@@ -69,6 +69,10 @@ local function connect(signal, callback)
     return connection
 end
 local function finite(n) return type(n)=="number" and n==n and math.abs(n)<1e12 end
+local function validSlot(slot)
+    return type(slot)=="string" and slot:match("^Slot[1-6]$")~=nil or
+        type(slot)=="number" and slot>=1 and slot<=6 and slot%1==0
+end
 local function validMacro(m)
     if type(m)~="table" or m.Version~=1 or type(m.Name)~="string" or type(m.Map)~="string"
         or type(m.Actions)~="table" or #m.Actions>20000 then return false end
@@ -76,7 +80,7 @@ local function validMacro(m)
         if type(a)~="table" or not finite(a.Time) or a.Time<0 or not finite(a.Wave) or a.Wave<0
             or type(a.Id)~="string" or not table.find({"Place","Upgrade","Priority","Sell"},a.Kind) then return false end
         if a.Kind=="Place" then
-            if not finite(a.Slot) or type(a.UnitName)~="string" or type(a.Position)~="table"
+            if not validSlot(a.Slot) or type(a.UnitName)~="string" or type(a.Position)~="table"
                 or not table.find({"Vector3","CFrame"},a.Position.Kind) or type(a.Position.Values)~="table"
                 or #a.Position.Values~=(a.Position.Kind=="CFrame" and 12 or 3) or not finite(a.Rot) then return false end
             for _,v in ipairs(a.Position.Values) do if not finite(v) then return false end end
@@ -171,7 +175,7 @@ end
 local function slotFor(model)
     local uuid=model:GetAttribute("UUID")
     for slot,unit in pairs(field("Slotbar") or {}) do
-        if unit.UUID==uuid then return tonumber(slot),unit end
+        if unit.UUID==uuid then return slot,unit end
     end
 end
 local function packPosition(position)
@@ -206,14 +210,17 @@ end
 
 -- One forwarding hook is reused across hub reloads. It observes only the Unit remote.
 bus=shared.BastionRebornCapture
+if bus and bus.Version~=2 then bus.Listener=nil;bus=nil end
 if not bus and remote then
     assert(type(hookmetamethod)=="function" and type(getnamecallmethod)=="function","This executor cannot record placement payloads.")
-    bus={Listener=nil}
+    bus={Listener=nil,Version=2}
     shared.BastionRebornCapture=bus
     local original
     original=hookmetamethod(game,"__namecall",newcclosure(function(self,...)
-        if self==remote and getnamecallmethod()=="FireServer" and bus.Listener then
+        local method=getnamecallmethod()
+        if self==remote and method=="FireServer" and bus.Listener then
             pcall(bus.Listener,...)
+            setnamecallmethod(method)
         end
         return original(self,...)
     end))
@@ -223,10 +230,10 @@ bus.Listener=function(kind,payload)
     if not H.Recording or type(payload)~="table" then return end
     if kind=="Place" then
         local position=packPosition(payload.position)
-        local slot=tonumber(payload.slot)
+        local slot=payload.slot
         local slots=field("Slotbar") or {}
-        local data=slots[payload.slot] or slots[tostring(payload.slot)] or slots[slot]
-        if not slot or not position or type(data)~="table" then return end
+        local data=slots[slot] or slots[tostring(slot)]
+        if not validSlot(slot) or not position or type(data)~="table" then return end
         table.insert(H.Pending,{At=os.clock(),Slot=slot,UUID=data.UUID,UnitName=data.UnitName,Position=position,Rot=tonumber(payload.rot) or 0})
         while #H.Pending>64 do table.remove(H.Pending,1) end
     elseif kind=="Sell" and H.Units[payload.unit] then
@@ -571,7 +578,7 @@ if player.OnTeleport and type(queue_on_teleport)=="function" then
         if not S.AutoExecute or H.Queued then return end
         local loader=string.format([[local ok,s=pcall(function()return game:GetService("HttpService"):JSONDecode(readfile(%q))end)
 if not ok or s.AutoExecute~=false then
-loadstring(game:HttpGet("https://raw.githubusercontent.com/lancedimailig/keroitic/refs/heads/main/AnimeReborn.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/lancedimailig/keroitic/refs/heads/main/AnimeReborn.luau?t="..os.time()))()
 end]],stateFile)
         local ok,problem=pcall(queue_on_teleport,loader)
         if ok then H.Queued=true else status("Teleport reload: "..tostring(problem)) end
@@ -579,6 +586,10 @@ end]],stateFile)
 end
 
 window.onUnloaded(H.Destroy)
+H.UI=widgets
+H.State=S
+H.Play=play
+H.ToggleRecording=toggleRecording
 refreshMacros()
 status("Ready")
 tabs.Macros:Select()
