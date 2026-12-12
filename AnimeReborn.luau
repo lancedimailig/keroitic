@@ -47,7 +47,7 @@ shared.BastionReborn = H
 local folder = "Bastion/AnimeReborn/" .. player.UserId
 local stateFile = folder .. "/state.json"
 local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", Mode="Wave + time", Name="", Webhook="",AutoExecute=true,Scale=0,Blur=true,
-    AutoMaxSpeed=false,AutoSkip=false,AfterMatch="Off"}
+    AutoMaxSpeed=false,AutoSkip=false,AfterMatch="Off",LobbyMode="Story",LobbySelections={}}
 local afterMatchOptions={"Off","Next stage or replay","Replay","Leave to lobby"}
 local fs = type(readfile)=="function" and type(writefile)=="function" and type(isfile)=="function"
 local window, widgets = nil, {}
@@ -105,6 +105,19 @@ if fs then
                 if type(saved[key])=="boolean" then S[key]=saved[key] end
             end
             if table.find(afterMatchOptions,saved.AfterMatch) then S.AfterMatch=saved.AfterMatch end
+            if type(saved.LobbyMode)=="string" then S.LobbyMode=saved.LobbyMode end
+            if type(saved.LobbySelections)=="table" then
+                for mode,choice in pairs(saved.LobbySelections) do
+                    if type(mode)=="string" and type(choice)=="table" then
+                        local clean={}
+                        for _,key in ipairs({"Map","Act","Difficulty"}) do
+                            if type(choice[key])=="string" then clean[key]=choice[key] end
+                        end
+                        if finite(choice.Floor) and choice.Floor>=1 and choice.Floor<=1000000 and choice.Floor%1==0 then clean.Floor=choice.Floor end
+                        S.LobbySelections[mode]=clean
+                    end
+                end
+            end
             for _,key in ipairs({"Selected","MappingMap","Mode","Name","Webhook"}) do
                 if type(saved[key])=="string" then S[key]=saved[key] end
             end
@@ -529,9 +542,107 @@ local function refreshMacros()
     refresh(widgets.Macro,#macroLabels>0 and macroLabels or {"No recordings"},selectedLabel)
     refreshMapping()
 end
-local lobby=section("Lobby","Game maps")
-lobby:Paragraph({Header="Anime Reborn",Body="Select maps in the game's own lobby. Assign a macro below for automatic playback when its map starts."})
-lobby:Dropdown({Name="Map catalog",Search=true,Options=catalog,Default=1,Callback=function()end})
+local lobby=section("Lobby","Match selection")
+local lobbyMaps={}
+local modeTitles={Story="Story",Raid="Raids",Dungeon="Dungeon",Infinite="Infinite",Legend="Legend stages",
+    Adventure="Adventure",Challenge="Challenges",Elementals="Soul Caverns",Tower="Infinity Castle"}
+local modeOrder={"Story","Raid","Dungeon","Infinite","Legend","Adventure","Challenge","Elementals"}
+local function scenarioIds(map,mode)
+    local entry=mapsFolder:FindFirstChild(map)
+    local directory=entry and entry:FindFirstChild(mode)
+    local ids={}
+    if directory then
+        for _,child in ipairs(directory:GetChildren()) do
+            if child:IsA("ModuleScript") and tonumber(child.Name) then table.insert(ids,child.Name) end
+        end
+    end
+    table.sort(ids,function(a,b)return tonumber(a)<tonumber(b)end)
+    return ids
+end
+for _,mode in ipairs(modeOrder) do
+    local choices={}
+    for _,name in ipairs(catalog) do
+        local entry=mapsFolder:FindFirstChild(name)
+        local released=entry and entry:FindFirstChild("Released")
+        if (not released or released.Value==true) and #scenarioIds(name,mode)>0 then table.insert(choices,name) end
+    end
+    if #choices>0 then lobbyMaps[mode]=choices end
+end
+local towerModule=RS.Registry:FindFirstChild("HellTowerData")
+local towerData=towerModule and gameModule(towerModule)
+if towerData then table.insert(modeOrder,"Tower") end
+local modeLabels,modeIds={},{}
+for _,mode in ipairs(modeOrder) do
+    if lobbyMaps[mode] or mode=="Tower" then
+        local label=modeTitles[mode];table.insert(modeLabels,label);modeIds[label]=mode
+    end
+end
+if #modeLabels==0 then modeLabels={"No game modes available"} end
+if not table.find(modeLabels,modeTitles[S.LobbyMode]) then S.LobbyMode=modeIds[modeLabels[1]] or "Story" end
+local lobbySync=false
+local lobbyDifficulties={}
+local function lobbyChoice()
+    S.LobbySelections[S.LobbyMode]=S.LobbySelections[S.LobbyMode] or {}
+    return S.LobbySelections[S.LobbyMode]
+end
+local function updateLobby()
+    lobbySync=true
+    local choice=lobbyChoice()
+    local castle=S.LobbyMode=="Tower" and towerData~=nil
+    widgets.LobbyMap:SetVisibility(not castle)
+    widgets.LobbyAct:SetVisibility(not castle)
+    widgets.LobbyFloor:SetVisibility(castle)
+    widgets.LobbyCastleMap:SetVisibility(castle)
+    local difficulties
+    if castle then
+        choice.Floor=choice.Floor or 1
+        local floor=towerData:GenerateFloor(choice.Floor)
+        choice.Map=floor.Map
+        if widgets.LobbyFloor.Text~=tostring(choice.Floor) then widgets.LobbyFloor:UpdateText(tostring(choice.Floor)) end
+        widgets.LobbyCastleMap:UpdateName("Map: "..tostring(choice.Map).." · Floor "..choice.Floor)
+        difficulties=towerData.IsBossFloor(choice.Floor) and {"Normal"} or {"Normal","Hardcore"}
+    else
+        local maps=lobbyMaps[S.LobbyMode] or {}
+        if not table.find(maps,choice.Map) then choice.Map=maps[1] end
+        refresh(widgets.LobbyMap,#maps>0 and maps or {"No maps available"},choice.Map)
+        local acts=choice.Map and scenarioIds(choice.Map,S.LobbyMode) or {}
+        if not table.find(acts,choice.Act) then choice.Act=acts[1] end
+        refresh(widgets.LobbyAct,#acts>0 and acts or {"No stages available"},choice.Act)
+        difficulties=S.LobbyMode=="Story" and {"Normal","Nightmare"}
+            or {S.LobbyMode=="Infinite" and "Nightmare" or S.LobbyMode}
+    end
+    if not table.find(difficulties,choice.Difficulty) then choice.Difficulty=difficulties[1] end
+    lobbyDifficulties=difficulties
+    refresh(widgets.LobbyDifficulty,difficulties,choice.Difficulty)
+    lobbySync=false
+    save()
+end
+widgets.LobbyMode=lobby:Dropdown({Name="Game mode",Options=modeLabels,Default=table.find(modeLabels,modeTitles[S.LobbyMode]) or 1,Callback=function(value)
+    if lobbySync or not modeIds[value] or not widgets.LobbyDifficulty then return end
+    S.LobbyMode=modeIds[value];updateLobby()
+end})
+widgets.LobbyMap=lobby:Dropdown({Name="Map",Search=true,Options={"Loading maps"},Default=1,Callback=function(value)
+    if lobbySync or sync or not table.find(lobbyMaps[S.LobbyMode] or {},value) then return end
+    lobbyChoice().Map=value;updateLobby()
+end})
+widgets.LobbyAct=lobby:Dropdown({Name="Stage / act",Options={"Loading stages"},Default=1,Callback=function(value)
+    if lobbySync or sync then return end
+    local choice=lobbyChoice()
+    if choice.Map and table.find(scenarioIds(choice.Map,S.LobbyMode),value) then choice.Act=value;save() end
+end})
+widgets.LobbyFloor=lobby:Input({Name="Castle floor",Placeholder="1",Callback=function(value)
+    if lobbySync or S.LobbyMode~="Tower" then return end
+    local floor=tonumber(value)
+    if not finite(floor) or floor<1 or floor%1~=0 or floor>1000000 then return end
+    if widgets.LobbyFloor.Text~=value or lobbyChoice().Floor==floor then return end
+    lobbyChoice().Floor=floor;updateLobby()
+end})
+widgets.LobbyCastleMap=lobby:Label({Text="Map follows the selected floor"})
+widgets.LobbyDifficulty=lobby:Dropdown({Name="Difficulty",Options={"Normal"},Default=1,Callback=function(value)
+    if lobbySync or sync or not table.find(lobbyDifficulties,value) then return end
+    lobbyChoice().Difficulty=value;save()
+end})
+updateLobby()
 local live=section("Match","Match status")
 widgets.Match=live:Label({Text="Waiting for match data"})
 local automation=section("Match","Match automation")
@@ -681,7 +792,7 @@ end})
 local settings=section("UI Settings","Display")
 settings:Slider({Name="UI scale",Minimum=0.45,Maximum=1,Default=window:GetScale(),Precision=2,Callback=function(value) S.Scale=value;window:SetScale(value);save() end})
 settings:Toggle({Name="Acrylic blur",Default=S.Blur,Callback=function(value) S.Blur=value;window:SetAcrylicBlurState(value);save() end})
-settings:Toggle({Name="Reload after teleport",Default=S.AutoExecute,Callback=function(value) S.AutoExecute=value;save() end})
+settings:Toggle({Name="Auto exec",Default=S.AutoExecute,Callback=function(value) S.AutoExecute=value;save() end})
 settings:Button({Name="Unload hub",Callback=function() window:Unload() end})
 if player.OnTeleport and type(queue_on_teleport)=="function" then
     connect(player.OnTeleport,function()
