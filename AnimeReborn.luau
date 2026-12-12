@@ -25,6 +25,7 @@ SOFTWARE.
 ]]
 local function createMacLib()
     local source = game:HttpGet("https://github.com/biggaboy212/Maclib/releases/download/9.Maclib/maclib.txt")
+    source = source:gsub('local newGui = Instance.new%("ScreenGui"%)', 'local newGui = Instance.new("ScreenGui")\nnewGui.Name = "BastionAnimeReborn"', 1)
     local compiled, problem = loadstring(source, "Bastion.MacLib")
     assert(compiled, problem)
     return compiled()
@@ -132,13 +133,21 @@ local function save()
         saving=false
     end)
 end
-local store = require(RS:WaitForChild("GameStore",20))
-local profileModule = require(RS:WaitForChild("Libs"):WaitForChild("DataAccessAPIClient"))
+local function gameModule(module)
+    status("Loading "..module.Name)
+    local identity=getthreadidentity()
+    setthreadidentity(2)
+    local ok,result=pcall(require,module)
+    setthreadidentity(identity)
+    assert(ok,result)
+    return result
+end
+local store = gameModule(RS:WaitForChild("GameStore",20))
+local profileModule = gameModule(RS:WaitForChild("Libs"):WaitForChild("DataAccessAPIClient"))
 local profile = profileModule:GetAPI():GetLocalProfileClass()
-local registry = require(RS.Libs.RegistryAPI)
-local buff = require(RS.Libs:WaitForChild("BuffLib"))
+local buff = gameModule(RS.Libs:WaitForChild("BuffLib"))
 local events = RS:WaitForChild("Events")
-local remote = events:WaitForChild("Unit")
+local remote = events:FindFirstChild("Unit")
 local function state(key)
     local ok,value=pcall(store.get,key)
     if ok then return value end
@@ -191,12 +200,13 @@ local function append(action)
     widgets.Action:UpdateName(("%d · %s · %s"):format(#recording.Actions,action.Kind,action.UnitName or action.Id))
 end
 local function emit(kind,payload)
+    if not remote then status("Unit controls become available in a match.");return end
     if H.Alive then remote:FireServer(kind,payload) end
 end
 
 -- One forwarding hook is reused across hub reloads. It observes only the Unit remote.
 bus=shared.BastionRebornCapture
-if not bus then
+if not bus and remote then
     assert(type(hookmetamethod)=="function" and type(getnamecallmethod)=="function","This executor cannot record placement payloads.")
     bus={Listener=nil}
     shared.BastionRebornCapture=bus
@@ -208,6 +218,7 @@ if not bus then
         return original(self,...)
     end))
 end
+bus=bus or {Listener=nil}
 bus.Listener=function(kind,payload)
     if not H.Recording or type(payload)~="table" then return end
     if kind=="Place" then
@@ -371,6 +382,7 @@ local function ensureMap()
 end
 ensureMap()
 
+status("Loading MacLib")
 local MacLib=createMacLib()
 window=MacLib:Window({Title="Bastion",Subtitle="Anime Reborn",Size=UDim2.fromOffset(850,620),
     DragStyle=1,ShowUserInfo=true,Keybind=Enum.KeyCode.RightShift,AcrylicBlur=S.Blur})
@@ -568,6 +580,7 @@ end
 
 window.onUnloaded(H.Destroy)
 refreshMacros()
+status("Ready")
 tabs.Macros:Select()
 
 local unitsFolder=workspace:FindFirstChild("UnitsPlaced")
