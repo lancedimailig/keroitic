@@ -30,6 +30,307 @@ local function createMacLib()
     assert(compiled, problem)
     return compiled()
 end
+-- Lobby reward collector. Eligibility and requests mirror the supplied game client.
+local function installLobbyCollector(C)
+    local H,RS,P=C.H,C.RS,C.Player
+    local R={Alive=true,Busy=false,InitialDone=false,Started=os.clock(),Requested=0,Confirmed=0,Errors={},Pending={},Next={}}
+    local ui=C.Events:FindFirstChild("UiCommunication")
+    local loaded={}
+    local function alive()return R.Alive and H.Alive and game.PlaceId==17046374415 end
+    local function field(key)local value=C.Field(key);return type(value)=="table" and value or {}end
+    local function module(parent,name)
+        if loaded[name] then return loaded[name]end
+        local source=parent and parent:FindFirstChild(name)
+        if not source then return nil end
+        setthreadidentity(2)
+        local ok,value=pcall(require,source)
+        setthreadidentity(8)
+        if ok then loaded[name]=value;return value end
+        R.Errors[name]=tostring(value)
+    end
+    local function protected(label,fn)
+        local ok,reason=pcall(fn)
+        setthreadidentity(8)
+        if not ok then R.Errors[label]=tostring(reason)else R.Errors[label]=nil end
+    end
+    local function invoke(remote,...)
+        assert(remote,"Claim service unavailable")
+        local args=table.pack(...)
+        local done,ok,response=false,false,nil
+        task.spawn(function()
+            if not alive()then done=true;return end
+            ok,response=pcall(remote.InvokeServer,remote,table.unpack(args,1,args.n));done=true
+        end)
+        local deadline=os.clock()+10
+        repeat task.wait(0.1)until done or not alive() or os.clock()>deadline
+        assert(alive(),"Collection stopped")
+        assert(done,"Claim service timed out")
+        assert(ok,response)
+        return response
+    end
+    local function submit(key,stamp,send,confirmed)
+        if not alive()then return end
+        key=key..":"..tostring(stamp)
+        if R.Pending[key] or os.clock()<(R.Next[key] or 0)then return end
+        R.Pending[key]={Check=confirmed,At=os.clock()}
+        R.Requested+=1;R.LastClaim=key
+        local ok,response=pcall(send)
+        setthreadidentity(8)
+        if not ok or response==false or (type(response)=="table" and response.Result==false)then
+            R.Pending[key]=nil;R.Next[key]=os.clock()+60
+            R.Errors[key]=ok and tostring(type(response)=="table" and response.Message or "Claim not accepted")or tostring(response)
+        elseif type(response)=="table" and response.Result==true then
+            R.Pending[key]=nil;R.Next[key]=os.clock()+60;R.Confirmed+=1;R.Errors[key]=nil
+        end
+        if alive()then task.wait(0.35)end
+    end
+    local function send(path,...)
+        assert(ui,"Lobby claim requests unavailable")
+        if alive()then ui:FireServer(path,...)end
+    end
+    local function reconcile()
+        for key,pending in pairs(R.Pending)do
+            local ok,done=pcall(pending.Check)
+            if ok and done then
+                R.Pending[key]=nil;R.Next[key]=os.clock()+60;R.Confirmed+=1;R.Errors[key]=nil
+            elseif os.clock()-pending.At>45 then
+                R.Pending[key]=nil;R.Next[key]=os.clock()+60;R.Errors[key]="Claim not confirmed yet"
+            end
+        end
+    end
+    local function claimedAll(list,level)
+        for i=1,level do if not table.find(list,i)then return false end end
+        return true
+    end
+    local function levels()
+        local level=math.max(0,math.floor(tonumber(C.Field("Level"))or 0))
+        local claimed=field("ClaimedLevelRewards")
+        if level>0 and not claimedAll(claimed,level)and not P:GetAttribute("ClaimingLevelPrizes")then
+            submit("Level",level..":"..#claimed,function()send("LevelRewards/ClaimEverything")end,
+                function()return claimedAll(field("ClaimedLevelRewards"),level)end)
+        end
+        local index=field("IndexData")
+        local max=math.max(0,math.floor(tonumber(index.IndexLevel)or 0))
+        local rewards=type(index.ClaimedLevelRewards)=="table" and index.ClaimedLevelRewards or {}
+        if max>0 and not claimedAll(rewards,max)and not P:GetAttribute("ClaimingIndexPrizes")then
+            submit("Unit index",max..":"..#rewards,function()send("UnitIndex/ClaimAllPrizes")end,
+                function()local data=field("IndexData");return claimedAll(data.ClaimedLevelRewards or {},max)end)
+        end
+    end
+    local function daily()
+        for _,entry in ipairs({{"DailyRewardsData","DailyRewards"},{"WelcomeBackData","WelcomeBack"}})do
+            local name,path=entry[1],entry[2]
+            local data=field(name)
+            local current,claimed=tonumber(data.CurrentDay)or 0,tonumber(data.ClaimedDays)or 0
+            if current>claimed then
+                submit(path,tostring(data.LastDay)..":"..current,function()send(path.."/ClaimCurrentDay")end,
+                    function()return (tonumber(field(name).ClaimedDays)or 0)>=current end)
+            end
+        end
+    end
+    local function quests()
+        local data=field("Quests")
+        local registry=module(RS.Libs,"RegistryAPI")
+        local definitions=registry and registry.registry and registry.registry.Quests or {}
+        local remote=C.Events:FindFirstChild("Quests")
+        if not remote then return end
+        for name,progress in pairs(type(data.ActiveQuests)=="table" and data.ActiveQuests or {})do
+            local definition=definitions[name]
+            local cfg=definition and definition.configuration
+            local needed=cfg and tonumber(cfg.PointsNeeded)
+            if needed and (tonumber(progress)or 0)>=math.max(0,needed)then
+                submit("Quest "..name,tostring(data.Day)..":"..tostring(data.Week),function()return invoke(remote,"ClaimQuest",name)end,
+                    function()return (field("Quests").ActiveQuests or {})[name]==nil end)
+            end
+        end
+        local board=C.Events:FindFirstChild("JJKQuestBoard")
+        local jjk=board and type(data.JJKBoard)=="table" and module(RS.Libs,"JJKQuests")
+        if jjk then
+            local day,week=jjk.clock()
+            local normalized=jjk.normalize(data.JJKBoard,day,week)
+            for _,quest in ipairs(jjk.QUESTS)do
+                if jjk.progress(quest,normalized).ready then
+                    submit("Quest board "..quest.id,day..":"..week,function()return invoke(board,"Claim",quest.id)end,
+                        function()return not jjk.progress(quest,jjk.normalize(field("Quests").JJKBoard,day,week)).ready end)
+                end
+            end
+        end
+    end
+    local function guide()
+        local data=field("Guidebook")
+        if not next(data)then return end
+        local config=module(RS.Libs,"GuidebookConfig")
+        if not config then return end
+        for _,quest in ipairs(config.Quests)do
+            local _,complete,claimed=config.stateOf(data,quest)
+            if complete and not claimed and not config.isLocked(data,quest)then
+                submit("Guide "..quest.Id,data.Version or 1,function()send("Guidebook/Claim",quest.Id)end,
+                    function()return field("Guidebook").Claimed and field("Guidebook").Claimed[quest.Id]==true end)
+            end
+        end
+        local _,ready,claimed=config.finalState(field("Guidebook"))
+        if ready and not claimed then
+            submit("Guide final",data.Version or 1,function()send("Guidebook/Claim",config.Final.Id)end,
+                function()return field("Guidebook").FinalClaimed==true end)
+        end
+    end
+    local function passes()
+        for _,entry in ipairs({{"BattlepassData","Battlepass/ClaimRewards"},{"EventBattlepassData","Battlepass/ClaimEventRewards"}})do
+            local name,path=entry[1],entry[2]
+            local data=field(name)
+            local level=tonumber(data.Level)or 0
+            if (tonumber(data.ClaimedFree)or 0)<level or (data.HasPremium==true and (tonumber(data.ClaimedPremium)or 0)<level)then
+                submit(path,tostring(data.BattlepassName)..":"..level..":"..tostring(data.ClaimedFree)..":"..tostring(data.ClaimedPremium),function()send(path)end,
+                    function()local now=field(name);return (tonumber(now.ClaimedFree)or 0)>=level and (data.HasPremium~=true or (tonumber(now.ClaimedPremium)or 0)>=level)end)
+            end
+        end
+    end
+    local function bingo()
+        local data=field("BingoData")
+        if type(data.Quests)~="table"then return end
+        local registry=module(RS.Libs,"RegistryAPI")
+        local definitions=registry and registry.registry and registry.registry.BingoQuests or {}
+        for id,quest in pairs(data.Quests)do
+            local cfg=definitions[quest.QuestName]
+            if cfg and not quest.Claimed and (tonumber(quest.Progress)or 0)>=(tonumber(cfg.MaxProgress)or math.huge)then
+                submit("Bingo square "..id,data.NextBingoIn,function()send("Bingo/ClaimSquare",id)end,
+                    function()return (field("BingoData").Quests or {})[id] and field("BingoData").Quests[id].Claimed==true end)
+            end
+        end
+        local function complete(points)
+            for _,id in ipairs(points)do if not(data.Quests[id]and data.Quests[id].Claimed)then return false end end
+            return true
+        end
+        local rows={}
+        for i=1,3 do
+            rows["H_"..i]={i..",1",i..",2",i..",3"}
+            rows["V_"..i]={"1,"..i,"2,"..i,"3,"..i}
+        end
+        rows.D_1={"1,1","2,2","3,3"};rows.D_2={"1,3","2,2","3,1"}
+        for id,points in pairs(rows)do
+            if complete(points)and not table.find(data.Claimed or {},id)then
+                submit("Bingo row "..id,data.NextBingoIn,function()send("Bingo/ClaimRow",{id})end,
+                    function()return table.find(field("BingoData").Claimed or {},id)~=nil end)
+            end
+        end
+    end
+    local function ranked()
+        for id,entry in pairs(field("LeaderboardData").PendingRewards or {})do
+            submit("Leaderboard "..id,tostring(entry.Season)..":"..tostring(entry.Rank),function()send("LeaderboardRewards/ClaimPrize",id)end,
+                function()return (field("LeaderboardData").PendingRewards or {})[id]==nil end)
+        end
+        for id,entry in pairs(field("TournamentsData").PreviousResults or {})do
+            if entry.RewardsToClaim and not entry.ClaimedRewards then
+                submit("Tournament "..id,"reward",function()send("TournamentRewards/ClaimPrize",id)end,
+                    function()local current=(field("TournamentsData").PreviousResults or {})[id];return not current or current.ClaimedRewards==true end)
+            end
+        end
+        local tower=field("HellTowerData")
+        local data=module(RS:FindFirstChild("Registry"),"HellTowerData")
+        local remote=C.Events:FindFirstChild("HellTowerClaimRewards")
+        if data and remote then
+            if type(tower.HeldRewards)=="table"and next(tower.HeldRewards)then
+                local count=#tower.HeldRewards
+                submit("Castle held rewards",tostring(tower.SeasonId)..":"..count,function()if alive()then remote:FireServer()end end,
+                    function()return #(field("HellTowerData").HeldRewards or {})<count end)
+            end
+            local candidates={}
+            for floor in pairs(data.MilestoneRewards or {})do
+                if type(floor)=="number"then table.insert(candidates,floor)end
+            end
+            if type(data.MilestoneAt)=="function"then
+                for floor=110,tonumber(tower.HighestRoom)or 0,tonumber(data.PostMilestoneEvery)or 10 do
+                    if data.MilestoneAt(floor)then table.insert(candidates,floor)end
+                end
+            end
+            table.sort(candidates)
+            for _,floor in ipairs(candidates)do
+                if floor<=(tonumber(tower.HighestRoom)or 0)and not(tower.ClaimData or {})[tostring(floor)]then
+                    submit("Castle milestones",tostring(tower.SeasonId)..":"..tower.HighestRoom,function()if alive()then remote:FireServer()end end,
+                        function()return (field("HellTowerData").ClaimData or {})[tostring(floor)]==true end)
+                    break
+                end
+            end
+        end
+    end
+    local inbox,nextInbox={},0
+    local function gifts()
+        local remote=C.Events:FindFirstChild("GetGiftInboxData")
+        if not remote then return end
+        if os.clock()>=nextInbox and not P:GetAttribute("GiftInboxRequestCooldown")then
+            nextInbox=os.clock()+30
+            local response=invoke(remote)
+            if type(response)=="table"then inbox={};for _,gift in pairs(response)do if gift.UUID then inbox[gift.UUID]=gift end end end
+        end
+        for uuid in pairs(inbox)do
+            if not P:GetAttribute("ClaimGiftCooldown")then
+                submit("Gift "..uuid,"inbox",function()send("GiftInbox/ClaimGift",uuid)end,function()return inbox[uuid]==nil end)
+            end
+        end
+    end
+    local function teamEvents()
+        local team=field("TeamEventData")
+        if not next(team)then return end
+        for _,entry in ipairs({{"Battlepass","TeamEventData","TeamEvent/ClaimRewards"},{"GlobalBattlepass","GlobalTeamEventData","TeamEvent/ClaimGlobalRewards"}})do
+            local pass=team[entry[1]]
+            if type(pass)=="table"then
+                local config=module(RS.Registry,entry[2])
+                local souls=tonumber(team.ContributedSouls)or 0
+                local count=RS:FindFirstChild("TeamEventCount")
+                local global=count and tonumber(count:GetAttribute(team.Team))or 0
+                for id,level in pairs(config and config.LevelData or {})do
+                    if type(id)=="number"and souls>=(tonumber(level.Exp)or math.huge)and (entry[1]~="GlobalBattlepass"or global>=(tonumber(level.Global)or math.huge))then
+                        local claimed=pass.Claimed or {}
+                        if not table.find(claimed.Regular or {},id)or(pass.HasPremium and not table.find(claimed.Premium or {},id))then
+                            submit(entry[3],tostring(pass.BattlepassName)..":"..id,function()send(entry[3])end,function()
+                                local now=field("TeamEventData")[entry[1]]or {};local done=now.Claimed or {}
+                                return table.find(done.Regular or {},id)~=nil and(not pass.HasPremium or table.find(done.Premium or {},id)~=nil)
+                            end)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    function R.Scan()
+        if not alive()or R.Busy then return end
+        R.Busy=true
+        reconcile()
+        for _,entry in ipairs({{"Daily rewards",daily},{"Quests",quests},{"Guide",guide},{"Level and index",levels},
+            {"Battle passes",passes},{"Bingo",bingo},{"Ranked rewards",ranked},{"Event rewards",teamEvents},{"Gifts",gifts}})do
+            if not alive()then break end
+            protected(entry[1],entry[2])
+        end
+        reconcile();R.Busy=false;R.InitialDone=true
+        if C.Label and alive()then
+            setthreadidentity(8)
+            C.Label:UpdateName(R.Requested==0 and "Auto collect · no claimable rewards"or "Auto collect · "..R.Confirmed.." claims confirmed")
+        end
+    end
+    function R.Destroy()R.Alive=false end
+    local function refresh()
+        if next(field("Guidebook"))then protected("Guide refresh",function()send("Guidebook/Refresh")end)end
+        for _,entry in ipairs({{"DailyRewardsData","DailyRewards"},{"WelcomeBackData","WelcomeBack"}})do
+            if next(field(entry[1]))then protected(entry[2].." refresh",function()send(entry[2].."/UpdateDays")end)end
+        end
+    end
+    if alive()then task.spawn(function()
+        setthreadidentity(8)
+        -- Refresh the same progress/day records that the native windows refresh on opening.
+        refresh()
+        local refreshAt=os.clock()+60
+        R.Scan()
+        -- Short follow-up passes pick up rewards unlocked by earlier claims (including Guide quests).
+        for _=1,3 do if not alive()then return end;task.wait(1);R.Scan()end
+        while alive()do task.wait(15);if alive()then
+            if os.clock()>=refreshAt then refreshAt=os.clock()+60;refresh()end
+            R.Scan()
+        end end
+    end)end
+    return R
+end
+
 -- Session and lobby extensions. All game actions use Anime Reborn's own requests.
 local function installFeatures(C)
     local H,S,P,RS,HTTP=C.H,C.S,C.Player,C.RS,C.HTTP
@@ -469,7 +770,8 @@ local function installFeatures(C)
             Macros=count,AutoJoin=S.AutoJoin,AutoSummon=S.AutoSummon,AutoReady=S.AutoReady,
             AutoSkip=S.AutoSkip,AfterMatch=S.AfterMatch,AutoPlayback=S.AutoPlayback,AutoExec=S.AutoExecute,
             Runs=F.Runs,Wins=F.Wins,Losses=F.Losses,Errors=F.Errors,FileAPIs=C.FS,
-            Clipboard=type(setclipboard)=="function",TeleportQueue=type(queue_on_teleport)=="function"}
+            Clipboard=type(setclipboard)=="function",TeleportQueue=type(queue_on_teleport)=="function",
+            AutoCollect=F.Collector and {Requested=F.Collector.Requested,Confirmed=F.Collector.Confirmed,Errors=F.Collector.Errors}}
         local json=HTTP:JSONEncode(report)
         if C.FS then writefile(C.Folder.."/debug.json",json)end
         if type(setclipboard)=="function" then setclipboard(json)end
@@ -491,7 +793,7 @@ local function installFeatures(C)
     function F.Tick(started,finished)
         local now=os.clock()
         local match=C.Events:FindFirstChild("Unit")~=nil
-        if not match and S.AutoJoin then
+        if not match and S.AutoJoin and (not F.Collector or F.Collector.InitialDone or now-F.Collector.Started>=30) then
             if queueState then
                 if queueState.owner==P.UserId and not queueState.starting and now>=nextStart then
                     nextStart=now+math.max(5,S.StartDelay)
@@ -544,6 +846,7 @@ local function installFeatures(C)
     end
     function F.Destroy()
         F.Alive=false
+        if F.Collector then F.Collector.Destroy()end
         pcall(stopMoving)
         if renderingDisabled then pcall(function()run:Set3dRenderingEnabled(true)end)end
         pcall(fpsBoost,false);pcall(hideNames,false);pcall(hideUser,false);pcall(restoreAll,themeOriginals)
@@ -555,6 +858,9 @@ local function installFeatures(C)
     if S.HideUser then attempt("Hide user",function()hideUser(true)end)end
     if S.MoveAround then attempt("Move around",function()moveAround(true)end)end
     applyTheme()
+    local collectSection=C.Section("Lobby","Automatic collection")
+    widgets.AutoCollect=collectSection:Label({Text=game.PlaceId==17046374415 and "Auto collect · checking lobby rewards"or "Auto collect · available in lobby"})
+    F.Collector=installLobbyCollector({H=H,RS=RS,Player=P,Events=C.Events,Field=C.Field,Label=widgets.AutoCollect})
     nextJoin=os.clock()+S.JoinDelay;nextSummon=os.clock()+S.SummonDelay;nextReady=os.clock()+S.ReadyDelay
     return F
 end
