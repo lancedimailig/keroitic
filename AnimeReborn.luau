@@ -30,6 +30,535 @@ local function createMacLib()
     assert(compiled, problem)
     return compiled()
 end
+-- Session and lobby extensions. All game actions use Anime Reborn's own requests.
+local function installFeatures(C)
+    local H,S,P,RS,HTTP=C.H,C.S,C.Player,C.RS,C.HTTP
+    local F={Alive=true,Started=os.clock(),Runs=0,Wins=0,Losses=0,Rewards={},Errors={},Restores={}}
+    local sessionFile=C.Folder.."/session.json"
+    local sessionStarted=os.time()
+    if C.FS then pcall(function()
+        if not isfile(sessionFile) then return end
+        local saved=HTTP:JSONDecode(readfile(sessionFile))
+        if type(saved)~="table" or saved.Version~=1 then return end
+        for _,key in ipairs({"Runs","Wins","Losses"})do
+            if type(saved[key])=="number" and saved[key]>=0 and saved[key]<1e9 then F[key]=saved[key]end
+        end
+        if type(saved.Started)=="number" and saved.Started>0 and saved.Started<=os.time() then sessionStarted=saved.Started end
+        if type(saved.Rewards)=="table" then for key,value in pairs(saved.Rewards)do
+            if type(key)=="string" and type(value)=="number" and math.abs(value)<1e12 then F.Rewards[key]=value end
+        end end
+    end)end
+    local function saveSession()
+        if not C.FS then return end
+        local data={Version=1,Started=sessionStarted,Runs=F.Runs,Wins=F.Wins,Losses=F.Losses,Rewards=F.Rewards}
+        local raw=HTTP:JSONEncode(data)
+        writefile(sessionFile..".pending",raw)
+        assert(readfile(sessionFile..".pending")==raw,"Session save verification failed")
+        writefile(sessionFile,raw)
+    end
+    local widgets=C.Widgets
+    local run=game:GetService("RunService")
+    local tp=game:GetService("TeleportService")
+    local lighting=game:GetService("Lighting")
+    local function attempt(label,fn)
+        local ok,value=pcall(fn)
+        if not ok then
+            local message=tostring(value)
+            if F.Errors[label]~=message then F.Errors[label]=message;C.Status(label..": "..message) end
+        else F.Errors[label]=nil end
+        return ok,value
+    end
+    local function toggle(sec,label,key,changed)
+        local control
+        control=sec:Toggle({Name=label,Default=S[key],Callback=function(value)
+            S[key]=value;C.Save()
+            if changed then attempt(label,function() changed(value) end) end
+        end})
+        widgets[key]=control
+        return control
+    end
+    local function delay(sec,label,key)
+        widgets[key]=sec:Slider({Name=label,Minimum=0,Maximum=120,Default=S[key],Precision=1,Callback=function(value)
+            S[key]=math.clamp(value,0,120);C.Save()
+        end})
+    end
+    local function job(label,fn)
+        if F[label] then return end
+        F[label]=true
+        task.spawn(function()
+            setthreadidentity(8)
+            if F.Alive then attempt(label,fn) end
+            F[label]=nil
+        end)
+    end
+    local nextJoin,nextStart,nextSummon,nextReady=0,0,0,0
+    local queueState
+    local queueRemote=C.Events:FindFirstChild("PlayQueue")
+    local uiRemote=C.Events:FindFirstChild("UiCommunication")
+    local function joinSelection()
+        local choice=C.LobbyChoice()
+        if S.LobbyMode=="Tower" then
+            local event=C.Events:FindFirstChild("HellTower")
+            assert(event,"Infinity Castle requests unavailable here")
+            event:FireServer(choice.Floor or 1,choice.Difficulty or "Normal")
+            C.Status("Infinity Castle entry requested")
+            return
+        end
+        assert(uiRemote,"Join requests are available in the lobby")
+        assert(choice.Map and choice.Act and table.find(C.ScenarioIds(choice.Map,S.LobbyMode),choice.Act),"Select a map and stage first")
+        local payload={GameScenarioID=tonumber(choice.Act),GameType=S.LobbyMode,MapName=choice.Map,
+            MapDisplayName=choice.Map,Difficulty=choice.Difficulty,FriendsOnly=true}
+        -- The same requirement checks used by the native map selector preserve locks and entry costs.
+        local requirements=RS.Libs:FindFirstChild("QueueLibrary")
+        if requirements then
+            local lib=C.GameModule(requirements)
+            payload.Owner=P;payload.Currency="CandyKey"
+            local allowed,reason=lib:CheckRequirements(P,payload)
+            setthreadidentity(8)
+            payload.Owner=nil
+            assert(allowed==true,type(allowed)=="string" and allowed or tostring(reason or "Stage is locked or requires an entry item"))
+        end
+        if not S.AutoJoin or not H.Alive then return end
+        uiRemote:FireServer("PlayQueue/Create",payload)
+        setthreadidentity(8)
+        C.Status("Queue requested: "..choice.Map.." · Act "..choice.Act)
+    end
+    if queueRemote then C.Connect(queueRemote.OnClientEvent,function(kind,data)
+        if kind=="State" and type(data)=="table" then
+            if not queueState then nextStart=os.clock()+S.StartDelay end
+            queueState=data
+        elseif kind=="Closed" then queueState=nil;nextJoin=os.clock()+math.max(5,S.JoinDelay) end
+    end) end
+    local autoLobby=C.Section("Lobby","Auto join & start","Right")
+    widgets.JoinStatus=autoLobby:Label({Text="Uses your saved game mode, map, stage and difficulty"})
+    toggle(autoLobby,"Auto join & start","AutoJoin",function()nextJoin=os.clock()+S.JoinDelay;nextStart=os.clock()+S.StartDelay end)
+    delay(autoLobby,"Join delay (seconds)","JoinDelay")
+    delay(autoLobby,"Start delay (seconds)","StartDelay")
+    autoLobby:Button({Name="Leave queue",Callback=function()
+        if uiRemote then uiRemote:FireServer("PlayQueue/Leave") end
+        S.AutoJoin=false;widgets.AutoJoin:UpdateState(false);C.Save()
+    end})
+    local summonFolder=C.Events:FindFirstChild("Summoning")
+    local summonEvent=summonFolder and summonFolder:FindFirstChild("SummonEvent")
+    local summonPlanModule=RS.Libs:FindFirstChild("SummonPlan")
+    local summonPlan=summonPlanModule and C.GameModule(summonPlanModule)
+    local functionsModule=RS.Libs:FindFirstChild("GameFunctions")
+    local gameFunctions=functionsModule and C.GameModule(functionsModule)
+    local summonPending
+    local function inventoryCount()
+        local inventory=C.Field("Inventory")
+        local count=0
+        for _ in pairs(inventory and inventory.Units or {}) do count+=1 end
+        return inventory,count
+    end
+    local function summon()
+        assert(summonEvent,"Summoning is available in the lobby")
+        if P:GetAttribute("Summoning")==true then return end
+        local inventory,count=inventoryCount()
+        local n=S.SummonCount=="x10" and 10 or 1
+        assert(inventory and tonumber(inventory.MaxUnitStorage),"Inventory data unavailable")
+        assert(count+n<=inventory.MaxUnitStorage,"Unit storage is full")
+        local vip=gameFunctions and gameFunctions:HasVIP(C.Profile) or false
+        local cost=summonPlan and summonPlan.split(n,vip).cost or (n==10 and (vip and 400 or 500) or 50)
+        local gems=(C.Field("Currencies") or {}).Gems
+        assert(type(gems)=="number" and gems>=cost,"Not enough gems")
+        if not S.AutoSummon or not H.Alive then return end
+        summonPending={At=os.clock(),Gems=gems,Count=count}
+        summonEvent:FireServer(n==10 and "Summon10" or "Summon1")
+        C.Status("Summon requested · "..S.SummonCount)
+    end
+    local summonSection=C.Section("Lobby","Auto summon","Right")
+    toggle(summonSection,"Auto summon","AutoSummon",function()nextSummon=os.clock()+S.SummonDelay;summonPending=nil end)
+    widgets.SummonCount=summonSection:Dropdown({Name="Summon amount",Options={"x1","x10"},Default=S.SummonCount=="x10" and 2 or 1,Callback=function(value)
+        if table.find({"x1","x10"},value) then S.SummonCount=value;C.Save() end
+    end})
+    delay(summonSection,"Summon delay (seconds)","SummonDelay")
+    summonSection:Label({Text="Standard gem banner · stops on insufficient gems, full storage or timeout"})
+    local match=C.Section("Match","Match timing","Right")
+    toggle(match,"Auto ready","AutoReady",function()nextReady=os.clock()+S.ReadyDelay end)
+    delay(match,"Ready delay (seconds)","ReadyDelay")
+    delay(match,"Skip wave delay (seconds)","SkipDelay")
+    delay(match,"After-match delay (seconds)","EndDelay")
+    local macros=C.Section("Macros","Automatic playback","Right")
+    toggle(macros,"Auto playback every match","AutoPlayback",function(enabled)
+        if enabled then H.AutoDone=false;H.AutoAt=os.clock()+2
+        else H.Serial+=1;C.StopPlayback() end
+    end)
+    macros:Label({Text="Uses Macro Map assignments. Recordings save when stopped and at match end."})
+    local importSection=C.Section("Macros","Import / export macros","Right")
+    local importLink,importName="",""
+    importSection:Input({Name="Discord macro link",Placeholder="[Kero]https://cdn.discordapp.com/attachments/…",Callback=function(value)importLink=value end})
+    importSection:Input({Name="Imported macro name",Placeholder="Optional",Callback=function(value)importName=value end})
+    local function importMacro(link,name)
+        assert(not H.Recording and not H.Playing,"Stop recording and playback first")
+        assert(C.FS,"File APIs are required to save an imported macro")
+        assert(type(link)=="string","Paste a Discord attachment link")
+        local url=link:match("^%s*(.-)%s*$"):gsub("^%[Kero%]","")
+        assert(#url<=4096 and not url:find("[%s%c<>\\]"),"Paste one complete Discord attachment link")
+        local host,path=url:match("^https://([^/%?#]+)(/[^#]*)$")
+        assert((host=="cdn.discordapp.com" or host=="media.discordapp.net") and path:match("^/attachments/%d+/%d+/[^%?#]+"),"Use a Discord file attachment link")
+        local response=request({Url=url,Method="GET",Headers={Accept="application/json"}})
+        assert(type(response)=="table" and tonumber(response.StatusCode)==200,"Macro download failed; the Discord link may have expired")
+        assert(type(response.Body)=="string" and #response.Body<=200*1024,"Macro exceeds 200 KB")
+        local data=HTTP:JSONDecode(response.Body:gsub("^\239\187\191",""))
+        assert(type(data)=="table" and data.Game=="Anime Reborn","Import an Anime Reborn macro; other games are incompatible")
+        assert(C.ValidMacro(data) and #data.Actions>0,"Unsupported or invalid Anime Reborn macro format")
+        local count=0
+        local placed={}
+        for key,action in pairs(data.Actions) do
+            count+=1
+            assert(type(key)=="number" and key%1==0 and key>=1 and key<=#data.Actions,"Actions must be a list")
+            if action.Kind=="Place" then assert(not placed[action.Id],"Duplicate unit placement ID");placed[action.Id]=true
+            else assert(placed[action.Id],"Action references a missing unit placement") end
+        end
+        assert(count==#data.Actions,"Actions must be a contiguous list")
+        assert(RS.Registry.Maps:FindFirstChild(data.Map),"Macro map is unavailable in this game")
+        assert(not H.Recording and not H.Playing and H.Alive,"Import cancelled while macro state changed")
+        name=tostring(name or ""):match("^%s*(.-)%s*$")
+        if name=="" then name=data.Name end
+        assert(#name>0 and #name<=100,"Macro names must contain 1–100 characters")
+        local base,suffix=name,1
+        local function exists()
+            for _,m in pairs(S.Macros)do if m.Map==data.Map and m.Name==name then return true end end
+        end
+        while exists() do suffix+=1;name=base.." ("..suffix..")" end
+        -- Copy only the supported schema; never execute downloaded text.
+        local clean={Game="Anime Reborn",Version=1,Name=name,Map=data.Map,Actions=data.Actions}
+        local id=HTTP:GenerateGUID(false)
+        S.Macros[id]=clean;S.Selected=id;C.Save();C.RefreshMacros()
+        C.Status("Imported "..name.." · "..#data.Actions.." actions")
+        return id
+    end
+    F.ImportMacro=importMacro
+    importSection:Button({Name="Import macro",Callback=function()job("Import macro",function()importMacro(importLink,importName)end)end})
+    importSection:Button({Name="Export selected macro",Callback=function()attempt("Export macro",function()
+        assert(not H.Recording,"Stop recording first")
+        local m=assert(S.Macros[S.Selected],"Select a macro first")
+        local export={Game="Anime Reborn",Version=1,Name=m.Name,Map=m.Map,Actions=m.Actions}
+        local json=HTTP:JSONEncode(export)
+        if C.FS then writefile(C.Folder.."/macro-export.json",json) end
+        if type(setclipboard)=="function" then setclipboard(json) end
+        C.Status("Macro exported"..(type(setclipboard)=="function" and " to clipboard" or " to macro-export.json"))
+    end)end})
+    -- Reversible client-only presentation. Originals are retained for off/unload.
+    local function restoreAll(entries)
+        for object,properties in pairs(entries)do
+            for property,value in pairs(properties)do pcall(function()object[property]=value end)end
+        end
+        table.clear(entries)
+    end
+    local boosted={}
+    local quality
+    local function remember(entries,object,property,newValue)
+        local values=entries[object]
+        if not values then values={};entries[object]=values end
+        if values[property]==nil then values[property]=object[property] end
+        object[property]=newValue
+    end
+    local function boostObject(d)
+        if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
+            remember(boosted,d,"Enabled",false)
+        elseif d:IsA("PostEffect") then remember(boosted,d,"Enabled",false)
+        elseif d:IsA("BasePart") then remember(boosted,d,"CastShadow",false) end
+    end
+    local function fpsBoost(enabled)
+        if not enabled then
+            restoreAll(boosted)
+            if quality then pcall(function()settings().Rendering.QualityLevel=quality end);quality=nil end
+            return
+        end
+        if not quality then pcall(function()quality=settings().Rendering.QualityLevel;settings().Rendering.QualityLevel=Enum.QualityLevel.Level01 end)end
+        remember(boosted,lighting,"GlobalShadows",false)
+        for _,d in ipairs(workspace:GetDescendants())do boostObject(d)end
+        for _,d in ipairs(lighting:GetChildren())do boostObject(d)end
+    end
+    C.Connect(workspace.DescendantAdded,function(d)if S.FPSBoost then attempt("FPS boost",function()boostObject(d)end)end end)
+    C.Connect(lighting.ChildAdded,function(d)if S.FPSBoost then attempt("FPS boost",function()boostObject(d)end)end end)
+    local hiddenNames={}
+    local function hideNames(enabled)
+        if not enabled then restoreAll(hiddenNames);return end
+        local character=P.Character
+        if not character then return end
+        for _,d in ipairs(character:GetDescendants())do
+            if d:IsA("Humanoid") then remember(hiddenNames,d,"DisplayDistanceType",Enum.HumanoidDisplayDistanceType.None)
+            elseif d:IsA("BillboardGui") then remember(hiddenNames,d,"Enabled",false)end
+        end
+    end
+    local root=game:GetService("CoreGui"):FindFirstChild("BastionAnimeReborn",true)
+    local hiddenText={}
+    local nameSync=false
+    local function conceal(d)
+        if not S.HideUser or nameSync or not (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")) then return end
+        if root and d:IsDescendantOf(root) then return end -- MacLib has its own user-info switch.
+        local text=d.Text
+        local replacement=text
+        for _,name in ipairs({P.Name,P.DisplayName})do
+            if name and name~="" then local escaped=name:gsub("([^%w])","%%%1");replacement=replacement:gsub(escaped,"Player")end
+        end
+        if replacement~=text then nameSync=true;remember(hiddenText,d,"Text",replacement);nameSync=false end
+    end
+    local watched=setmetatable({},{__mode="k"})
+    local function watchText(d)
+        if watched[d] or not (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox"))then return end
+        watched[d]=true
+        C.Connect(d:GetPropertyChangedSignal("Text"),function()if S.HideUser then conceal(d)end end)
+        conceal(d)
+    end
+    local playerGui=P:WaitForChild("PlayerGui")
+    C.Connect(playerGui.DescendantAdded,watchText)
+    local function hideUser(enabled)
+        C.Window:SetUserInfoState(not enabled)
+        if not enabled then nameSync=true;restoreAll(hiddenText);nameSync=false;return end
+        for _,d in ipairs(playerGui:GetDescendants())do watchText(d);conceal(d)end
+    end
+    C.Connect(P.CharacterAdded,function(character)
+        if S.HideName then task.defer(function()if F.Alive then hideNames(true)end end)end
+        C.Connect(character.DescendantAdded,function()if S.HideName then hideNames(true)end end)
+    end)
+    local screen=Instance.new("ScreenGui")
+    screen.Name="BastionSession";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=2147483646
+    screen.Parent=(type(gethui)=="function" and gethui()) or game:GetService("CoreGui")
+    local cover=Instance.new("Frame");cover.Name="Cover";cover.Size=UDim2.fromScale(1,1);cover.BackgroundColor3=Color3.new(0,0,0);cover.BorderSizePixel=0;cover.Visible=false;cover.Parent=screen
+    local dashboard=Instance.new("TextLabel");dashboard.Name="Dashboard";dashboard.Size=UDim2.new(1,-40,1,-100);dashboard.Position=UDim2.fromOffset(20,20)
+    dashboard.BackgroundTransparency=1;dashboard.TextColor3=Color3.fromRGB(235,235,245);dashboard.Font=Enum.Font.GothamMedium;dashboard.TextSize=22;dashboard.TextWrapped=true;dashboard.Parent=cover
+    local restoreButton=Instance.new("TextButton");restoreButton.Name="Restore";restoreButton.Text="Restore screen";restoreButton.Size=UDim2.fromOffset(180,42);restoreButton.Position=UDim2.new(0.5,-90,1,-62)
+    restoreButton.BackgroundColor3=Color3.fromRGB(30,30,40);restoreButton.TextColor3=Color3.new(1,1,1);restoreButton.TextSize=16;restoreButton.Parent=cover
+    local renderingDisabled=false
+    local windowWasOpen
+    local function overlay()
+        cover.Visible=S.BlackScreen or S.AFKDashboard
+        dashboard.Visible=S.AFKDashboard
+        if cover.Visible~=renderingDisabled then
+            if cover.Visible then windowWasOpen=C.Window:GetState();C.Window:SetState(false)
+            elseif windowWasOpen~=nil then C.Window:SetState(windowWasOpen);windowWasOpen=nil end
+            run:Set3dRenderingEnabled(not cover.Visible);renderingDisabled=cover.Visible
+        end
+    end
+    C.Connect(restoreButton.MouseButton1Click,function()
+        S.BlackScreen=false;S.AFKDashboard=false
+        widgets.BlackScreen:UpdateState(false);widgets.AFKDashboard:UpdateState(false);C.Save();overlay()
+    end)
+    local session=C.Section("Session","Session controls")
+    toggle(session,"AFK dashboard","AFKDashboard",overlay)
+    toggle(session,"Black screen","BlackScreen",overlay)
+    toggle(session,"Hide name","HideName",hideNames)
+    toggle(session,"Hide user","HideUser",hideUser)
+    toggle(session,"FPS boost","FPSBoost",fpsBoost)
+    local moveKey="BastionRebornMove"
+    local moveRoot,moveCenter,moveHumanoid,movePoint
+    local function stopMoving()
+        run:UnbindFromRenderStep(moveKey)
+        if moveHumanoid and moveHumanoid.Parent then pcall(function()moveHumanoid:Move(Vector3.new(0,0,0),false)end)end
+        moveRoot=nil;moveCenter=nil;moveHumanoid=nil
+    end
+    local function moveAround(enabled)
+        stopMoving()
+        if not enabled then return end
+        run:BindToRenderStep(moveKey,201,function()
+            if not F.Alive or not H.Alive then stopMoving();return end
+            if H.Recording or H.Queued or C.State("GameFinished") then
+                if moveHumanoid and moveHumanoid.Parent then moveHumanoid:Move(Vector3.new(0,0,0),false)end
+                return
+            end
+            local character=P.Character
+            local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+            local part=character and character:FindFirstChild("HumanoidRootPart")
+            if not humanoid or not part or humanoid.Health<=0 or humanoid.Sit then return end
+            if part~=moveRoot then moveRoot=part;moveHumanoid=humanoid;moveCenter=part.Position;movePoint=0 end
+            local function direction()
+                local angle=movePoint*math.pi/4
+                local delta=moveCenter+Vector3.new(math.cos(angle)*4,0,math.sin(angle)*4)-part.Position
+                return Vector3.new(delta.X,0,delta.Z)
+            end
+            local delta=direction()
+            if delta.Magnitude<1 then movePoint=(movePoint+1)%8;delta=direction()end
+            humanoid:Move(delta.Magnitude>0.1 and delta.Unit or Vector3.new(0,0,0),false)
+        end)
+    end
+    toggle(session,"Move around","MoveAround",moveAround)
+    toggle(session,"Anti-AFK","AntiAFK")
+    toggle(session,"Auto rejoin","AutoRejoin",function()F.DisconnectedAt=nil;F.RejoinAttempts=0 end)
+    delay(session,"Rejoin delay (seconds)","RejoinDelay")
+    session:Label({Text="Rejoins the lobby after a disconnect; Auto join can resume your saved match selection"})
+    session:Button({Name="Reset dashboard session",Callback=function()
+        F.Runs=0;F.Wins=0;F.Losses=0;F.Rewards={};sessionStarted=os.time()
+        attempt("Save session",saveSession);C.Status("Dashboard session reset")
+    end})
+    C.Connect(P.Idled,function()
+        if not S.AntiAFK then return end
+        attempt("Anti-AFK",function()
+            local user=game:GetService("VirtualUser")
+            user:CaptureController();user:ClickButton2(Vector2.new())
+        end)
+    end)
+    C.Connect(game:GetService("GuiService").ErrorMessageChanged,function(message)
+        local lower=tostring(message):lower()
+        if lower:find("disconnect",1,true) or lower:find("connection",1,true) or lower:find("kicked",1,true) then
+            F.DisconnectedAt=F.DisconnectedAt or os.clock();F.RejoinAttempts=0
+        end
+    end)
+    C.Connect(tp.TeleportInitFailed,function(player)
+        if player==P then H.Queued=false;F.RejoinAt=os.clock()+10;nextJoin=os.clock()+10 end
+    end)
+    local autoScale=C.Section("UI Settings","Automatic layout")
+    local function fitScale()
+        local camera=workspace.CurrentCamera
+        if not camera then return end
+        local size=camera.ViewportSize
+        C.Window:SetScale(math.clamp(math.min((size.X-30)/850,(size.Y-50)/620),0.45,1))
+    end
+    toggle(autoScale,"Auto UI scale","AutoScale",function(enabled)if enabled then fitScale()end end)
+    autoScale:Label({Text="Fits the hub to the current viewport"})
+    local themes=C.Section("UI Settings","Theme sharing","Right")
+    local presets={Default={Name="Default",Background="#0f0f0f",Text="#ffffff",Accent="#ffffff"},
+        Midnight={Name="Midnight",Background="#141827",Text="#dbe6ff",Accent="#8dafff"},
+        Violet={Name="Violet",Background="#1d1428",Text="#f1e2ff",Accent="#c595ff"}}
+    local themeOriginals={}
+    local function hex(value)return Color3.fromHex(value:gsub("^#",""))end
+    local function applyThemeObject(d)
+        if not d:IsA("GuiObject") then return end
+        local original=themeOriginals[d]
+        if not original then
+            original={};themeOriginals[d]=original
+            for _,key in ipairs({"BackgroundColor3","TextColor3","ImageColor3"})do
+                pcall(function()original[key]=d[key]end)
+            end
+        end
+        for key,color in pairs(original)do
+            local value=color
+            if key=="TextColor3" and color.R>0.8 and color.G>0.8 and color.B>0.8 then value=hex(S.Theme.Text)
+            elseif key=="BackgroundColor3" and color.R>0.015 and color.R<0.15 and math.abs(color.R-color.G)<0.01 and math.abs(color.G-color.B)<0.01 then value=hex(S.Theme.Background)
+            elseif key=="ImageColor3" and color==Color3.new(1,1,1) and (d.Name:lower():find("slider") or d.Name:lower():find("toggle")) then value=hex(S.Theme.Accent)end
+            pcall(function()d[key]=value end)
+        end
+    end
+    local function applyTheme()
+        if root then for _,d in ipairs(root:GetDescendants())do applyThemeObject(d)end end
+        C.Save()
+    end
+    if root then C.Connect(root.DescendantAdded,function(d)task.defer(function()if F.Alive then applyThemeObject(d)end end)end)end
+    widgets.Theme=themes:Dropdown({Name="Theme",Options={"Default","Midnight","Violet"},Default=table.find({"Default","Midnight","Violet"},S.Theme.Name) or 1,Callback=function(value)
+        if presets[value] then S.Theme=table.clone(presets[value]);applyTheme()end
+    end})
+    local themeJson=""
+    themes:Input({Name="Theme JSON",Placeholder="Paste a shared theme",Callback=function(value)themeJson=value end})
+    themes:Button({Name="Import theme",Callback=function()attempt("Import theme",function()
+        assert(#themeJson<4096,"Theme is too large")
+        local value=HTTP:JSONDecode(themeJson)
+        assert(type(value)=="table" and value.Format=="BastionTheme" and value.Version==1,"Invalid theme format")
+        local theme={Name=tostring(value.Name or "Custom"):sub(1,40)}
+        for _,key in ipairs({"Background","Text","Accent"})do
+            assert(type(value[key])=="string" and value[key]:match("^#%x%x%x%x%x%x$"),"Invalid theme color")
+            theme[key]=value[key]
+        end
+        S.Theme=theme;applyTheme();C.Status("Theme imported and saved")
+    end)end})
+    themes:Button({Name="Export theme",Callback=function()attempt("Export theme",function()
+        local value=table.clone(S.Theme);value.Format="BastionTheme";value.Version=1
+        local json=HTTP:JSONEncode(value)
+        if C.FS then writefile(C.Folder.."/theme.json",json)end
+        assert(type(setclipboard)=="function" or C.FS,"Clipboard and file APIs unavailable")
+        if type(setclipboard)=="function" then setclipboard(json)end
+        C.Status("Theme exported")
+    end)end})
+    local debug=C.Section("Session","Diagnostics","Right")
+    debug:Button({Name="Export debug",Callback=function()attempt("Export debug",function()
+        local count=0;for _ in pairs(S.Macros)do count+=1 end
+        local report={Version=2,Game="Anime Reborn",PlaceId=game.PlaceId,PlaceVersion=game.PlaceVersion,
+            Status=H.Status,Map=C.MapName(),Wave=C.State("CurrentWave"),Playing=H.Playing==true,Recording=H.Recording~=nil,
+            Macros=count,AutoJoin=S.AutoJoin,AutoSummon=S.AutoSummon,AutoReady=S.AutoReady,
+            AutoSkip=S.AutoSkip,AfterMatch=S.AfterMatch,AutoPlayback=S.AutoPlayback,AutoExec=S.AutoExecute,
+            Runs=F.Runs,Wins=F.Wins,Losses=F.Losses,Errors=F.Errors,FileAPIs=C.FS,
+            Clipboard=type(setclipboard)=="function",TeleportQueue=type(queue_on_teleport)=="function"}
+        local json=HTTP:JSONEncode(report)
+        if C.FS then writefile(C.Folder.."/debug.json",json)end
+        if type(setclipboard)=="function" then setclipboard(json)end
+        C.Status("Debug exported; webhook URL and account identity omitted")
+    end)end})
+    function F.Result(won,rewards,bonus)
+        F.Runs+=1;if won then F.Wins+=1 else F.Losses+=1 end
+        for _,group in ipairs({rewards or {},bonus or {}})do
+            for _,key in ipairs({"Currencies","Items"})do
+                for name,amount in pairs(type(group[key])=="table" and group[key] or {})do
+                    if type(amount)=="number" then F.Rewards[name]=(F.Rewards[name] or 0)+amount end
+                end
+            end
+        end
+        attempt("Save session",saveSession)
+    end
+    local displayAt,themeAt=0,0
+    local readySent=false
+    function F.Tick(started,finished)
+        local now=os.clock()
+        local match=C.Events:FindFirstChild("Unit")~=nil
+        if not match and S.AutoJoin then
+            if queueState then
+                if queueState.owner==P.UserId and not queueState.starting and now>=nextStart then
+                    nextStart=now+math.max(5,S.StartDelay)
+                    if uiRemote then uiRemote:FireServer("PlayQueue/Start");C.Status("Queue start requested")end
+                end
+            elseif now>=nextJoin then
+                nextJoin=now+math.max(15,S.JoinDelay)
+                job("Auto join",joinSelection)
+            end
+        end
+        if not match and S.AutoSummon then
+            if summonPending then
+                local _,count=inventoryCount()
+                local gems=(C.Field("Currencies") or {}).Gems
+                if count~=summonPending.Count or gems~=summonPending.Gems then
+                    summonPending=nil;nextSummon=now+math.max(1,S.SummonDelay)
+                elseif now-summonPending.At>30 then
+                    S.AutoSummon=false;widgets.AutoSummon:UpdateState(false);C.Save()
+                    summonPending=nil;C.Status("Summon was not confirmed; auto summon stopped")
+                end
+            elseif now>=nextSummon then
+                nextSummon=now+math.max(1,S.SummonDelay)
+                job("Auto summon",function()
+                    local ok,reason=pcall(summon)
+                    if not ok then S.AutoSummon=false;widgets.AutoSummon:UpdateState(false);C.Save();error(reason,0)end
+                end)
+            end
+        end
+        if not started and not finished and match and S.AutoReady and not readySent and now>=nextReady then
+            if C.Packets.StartVoteRequest then C.Packets.StartVoteRequest:Fire();readySent=true;C.Status("Ready vote sent")end
+        elseif started then readySent=false;nextReady=now+S.ReadyDelay end
+        if S.AutoRejoin and F.DisconnectedAt and now>=math.max(F.DisconnectedAt+S.RejoinDelay,F.RejoinAt or 0) and (F.RejoinAttempts or 0)<3 then
+            F.RejoinAttempts=(F.RejoinAttempts or 0)+1;F.RejoinAt=now+15
+            job("Auto rejoin",function()
+                if H.QueueTeleport then H.QueueTeleport()end
+                tp:Teleport(17046374415,P)
+            end)
+        end
+        if now>=displayAt then
+            displayAt=now+1
+            if S.AutoScale then fitScale()end
+            if S.HideName then hideNames(true)end
+            local rewards={};for name,count in pairs(F.Rewards)do table.insert(rewards,name..": "..count)end;table.sort(rewards)
+            local elapsed=math.max(0,os.time()-sessionStarted)
+            dashboard.Text=("Bastion · Anime Reborn\n%s\n%s · Wave %s / %s\nSession %02d:%02d:%02d\n%d runs · %d victories · %d defeats\n%s\n%s"):format(
+                S.HideUser and "Player" or P.DisplayName,C.MapName() or "Lobby",tostring(C.State("CurrentWave") or 0),tostring(C.State("MaxWaves") or "?"),
+                elapsed//3600,(elapsed//60)%60,elapsed%60,F.Runs,F.Wins,F.Losses,table.concat(rewards," · "),H.Status)
+        end
+        if now>=themeAt then themeAt=now+2;if root then for _,d in ipairs(root:GetDescendants())do applyThemeObject(d)end end end
+    end
+    function F.Destroy()
+        F.Alive=false
+        pcall(stopMoving)
+        if renderingDisabled then pcall(function()run:Set3dRenderingEnabled(true)end)end
+        pcall(fpsBoost,false);pcall(hideNames,false);pcall(hideUser,false);pcall(restoreAll,themeOriginals)
+        if screen then screen:Destroy()end
+    end
+    attempt("Session display",overlay)
+    if S.FPSBoost then attempt("FPS boost",function()fpsBoost(true)end)end
+    if S.HideName then attempt("Hide name",function()hideNames(true)end)end
+    if S.HideUser then attempt("Hide user",function()hideUser(true)end)end
+    if S.MoveAround then attempt("Move around",function()moveAround(true)end)end
+    applyTheme()
+    nextJoin=os.clock()+S.JoinDelay;nextSummon=os.clock()+S.SummonDelay;nextReady=os.clock()+S.ReadyDelay
+    return F
+end
+
 local function start()
 -- Anime Reborn client adapter, derived from the supplied lobby and match exports.
 local Players = game:GetService("Players")
@@ -49,18 +578,27 @@ local stateFile = folder .. "/state.json"
 local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", Mode="Wave + time", Name="", Webhook="",AutoExecute=true,Scale=0,Blur=true,
     AutoMaxSpeed=false,AutoSkip=false,AfterMatch="Off",LobbyMode="Story",LobbySelections={}}
 local afterMatchOptions={"Off","Next stage or replay","Replay","Leave to lobby"}
+local featureDefaults={AutoJoin=false,JoinDelay=3,StartDelay=2,AutoSummon=false,SummonCount="x1",SummonDelay=5,
+    AutoReady=false,ReadyDelay=1,SkipDelay=0,EndDelay=2,AutoPlayback=true,AutoRejoin=false,RejoinDelay=5,
+    AFKDashboard=false,BlackScreen=false,HideName=false,HideUser=false,FPSBoost=false,MoveAround=false,
+    AntiAFK=false,AutoScale=true,Theme={Name="Default",Background="#0f0f0f",Text="#ffffff",Accent="#ffffff"}}
+for key,value in pairs(featureDefaults) do S[key]=value end
 local fs = type(readfile)=="function" and type(writefile)=="function" and type(isfile)=="function"
 local window, widgets = nil, {}
 local bus
 local playbackSync=false
 function H.Destroy()
     if not H.Alive then return end
+    if H.Recording and H.ToggleRecording then pcall(H.ToggleRecording) end
+    if H.Flush then pcall(H.Flush) end
     H.Alive=false;H.Serial+=1;H.Playing=false
+    if H.Features then H.Features.Destroy() end
     if bus and bus.Listener==H.Capture then bus.Listener=nil end
     for _,link in ipairs(H.Connections) do link:Disconnect() end
     if window then pcall(function() window:Unload() end) end
 end
 local function status(message)
+    setthreadidentity(8)
     H.Status = tostring(message)
     if widgets.Status then widgets.Status:UpdateName(H.Status) end
 end
@@ -98,6 +636,22 @@ if fs then
         if isfile(stateFile) then
             local saved=HTTP:JSONDecode(readfile(stateFile))
             assert(type(saved)=="table" and saved.Version==1)
+            for key,default in pairs(featureDefaults) do
+                local value=saved[key]
+                if type(default)=="boolean" and type(value)=="boolean" then S[key]=value
+                elseif type(default)=="number" and finite(value) and value>=0 and value<=120 then S[key]=value end
+            end
+            if table.find({"x1","x10"},saved.SummonCount) then S.SummonCount=saved.SummonCount end
+            if type(saved.Theme)=="table" then
+                local theme={Name=tostring(saved.Theme.Name or "Custom"):sub(1,40)}
+                local valid=true
+                for _,key in ipairs({"Background","Text","Accent"}) do
+                    local value=saved.Theme[key]
+                    if type(value)~="string" or not value:match("^#%x%x%x%x%x%x$") then valid=false;break end
+                    theme[key]=value
+                end
+                if valid then S.Theme=theme end
+            end
             if type(saved.AutoExecute)=="boolean" then S.AutoExecute=saved.AutoExecute end
             if type(saved.Scale)=="number" and saved.Scale>=0.45 and saved.Scale<=1 then S.Scale=saved.Scale end
             if type(saved.Blur)=="boolean" then S.Blur=saved.Blur end
@@ -137,6 +691,7 @@ end
 local saving = false
 local dirty = false
 local function save()
+    if not H.Alive then return end
     dirty=true
     if saving or not fs then
         if not fs then status("File APIs unavailable. Changes last for this session.") end
@@ -144,6 +699,7 @@ local function save()
     end
     saving=true
     task.defer(function()
+        if not H.Alive then saving=false;return end
         repeat
             dirty=false
             local ok=pcall(function()
@@ -156,6 +712,14 @@ local function save()
         until not dirty
         saving=false
     end)
+end
+function H.Flush()
+    if fs and dirty then
+        local raw=HTTP:JSONEncode(S)
+        writefile(stateFile..".pending",raw)
+        assert(readfile(stateFile..".pending")==raw)
+        writefile(stateFile,raw);dirty=false
+    end
 end
 local function gameModule(module)
     status("Loading "..module.Name)
@@ -185,8 +749,12 @@ local speedRemote=events:FindFirstChild("GameSpeedRequest")
 local voteRemote=events:FindFirstChild("VoteEvent")
 local lobbyRemote=events:FindFirstChild("LobbyTeleport")
 local nextSpeedAt,nextSkipAt=0,0
+local skipDue
 local function skipWave()
     if not S.AutoSkip or not remote or state("GameFinished") or os.clock()<nextSkipAt then return end
+    skipDue=skipDue or os.clock()+S.SkipDelay
+    if os.clock()<skipDue then return end
+    skipDue=nil
     nextSkipAt=os.clock()+2
     packets.SkipVoteRequest:Fire(true)
 end
@@ -196,11 +764,12 @@ local function matchAutomation()
         nextSpeedAt=os.clock()+4
         speedRemote:FireServer(2)
     end
-    if state("CanSkip")==true then skipWave() end
+    if state("CanSkip")==true or H.SkipWindow then skipWave() else skipDue=nil end
 end
 if packets.SkipVoteState and packets.SkipVoteState.OnClientEvent then
     connect(packets.SkipVoteState.OnClientEvent,function(message)
-        if message=="CanSkip" then skipWave() end
+        H.SkipWindow=message=="CanSkip"
+        if H.SkipWindow then skipWave() else skipDue=nil end
     end)
 end
 local function endOptionAvailable(name,won)
@@ -216,7 +785,7 @@ local function endOptionAvailable(name,won)
 end
 local function finishAutomation()
     local result=H.LastResult
-    if not result or H.EndSubmitted or S.AfterMatch=="Off" or os.clock()-result.At<2 then return end
+    if not result or H.EndSubmitted or S.AfterMatch=="Off" or os.clock()-result.At<S.EndDelay then return end
     if not H.ReportComplete and os.clock()-result.At<10 then return end
     local action
     if S.AfterMatch=="Leave to lobby" then
@@ -501,7 +1070,7 @@ local fit=math.clamp(math.min((viewport.X-30)/850,(viewport.Y-50)/620),0.45,1)
 window:SetScale(S.Scale>0 and math.min(S.Scale,fit) or fit)
 local group=window:TabGroup()
 local tabs={}
-for _,name in ipairs({"Lobby","Match","Macros","Webhook","UI Settings"}) do tabs[name]=group:Tab({Name=name}) end
+for _,name in ipairs({"Lobby","Match","Macros","Webhook","Session","UI Settings"}) do tabs[name]=group:Tab({Name=name}) end
 local function section(tab,name,side)
     local result=tabs[tab]:Section({Side=side or "Left"})
     result:Header({Text=name})
@@ -650,7 +1219,7 @@ widgets.AutoSpeed=automation:Toggle({Name="Auto max game speed",Default=S.AutoMa
     S.AutoMaxSpeed=value;nextSpeedAt=0;save()
 end})
 widgets.AutoSkip=automation:Toggle({Name="Auto skip waves",Default=S.AutoSkip,Callback=function(value)
-    S.AutoSkip=value;nextSkipAt=0;save()
+    S.AutoSkip=value;nextSkipAt=0;skipDue=nil;save()
     if value and state("CanSkip")==true then skipWave() end
 end})
 widgets.AfterMatch=automation:Dropdown({Name="After match",Options=afterMatchOptions,Default=table.find(afterMatchOptions,S.AfterMatch) or 1,Callback=function(value)
@@ -761,7 +1330,7 @@ local function sendReport(won,duration,rewards,bonus,test)
     local unitLines={}
     for name,count in pairs(H.MacroUnits) do table.insert(unitLines,name.." ×"..count) end
     table.sort(unitLines)
-    local stats={"User: "..player.Name,"Level: "..tostring(field("Level") or "Unavailable")}
+    local stats={"User: "..((S.HideUser or S.HideName) and "Player" or player.Name),"Level: "..tostring(field("Level") or "Unavailable")}
     for name,value in pairs(field("Currencies") or {}) do
         if type(value)=="number" then table.insert(stats,name..": "..value) end
     end
@@ -790,20 +1359,29 @@ webhook:Button({Name="Test webhook",Callback=function()
     end)
 end})
 local settings=section("UI Settings","Display")
-settings:Slider({Name="UI scale",Minimum=0.45,Maximum=1,Default=window:GetScale(),Precision=2,Callback=function(value) S.Scale=value;window:SetScale(value);save() end})
+widgets.Scale=settings:Slider({Name="UI scale",Minimum=0.45,Maximum=1,Default=window:GetScale(),Precision=2,Callback=function(value)
+    S.Scale=value
+    if H.Features then S.AutoScale=false;widgets.AutoScale:UpdateState(false) end
+    window:SetScale(value);save()
+end})
 settings:Toggle({Name="Acrylic blur",Default=S.Blur,Callback=function(value) S.Blur=value;window:SetAcrylicBlurState(value);save() end})
 settings:Toggle({Name="Auto exec",Default=S.AutoExecute,Callback=function(value) S.AutoExecute=value;save() end})
 settings:Button({Name="Unload hub",Callback=function() window:Unload() end})
-if player.OnTeleport and type(queue_on_teleport)=="function" then
-    connect(player.OnTeleport,function()
+local function queueTeleport()
+        if H.Recording and H.ToggleRecording then pcall(H.ToggleRecording) end
+        if H.Flush then pcall(H.Flush) end
         if not S.AutoExecute or H.Queued then return end
+        if type(queue_on_teleport)~="function" then status("Auto exec needs the executor's teleport queue API");return end
         local loader=string.format([[local ok,s=pcall(function()return game:GetService("HttpService"):JSONDecode(readfile(%q))end)
 if not ok or s.AutoExecute~=false then
 loadstring(game:HttpGet("https://raw.githubusercontent.com/lancedimailig/keroitic/refs/heads/main/AnimeReborn.luau?t="..os.time()))()
 end]],stateFile)
         local ok,problem=pcall(queue_on_teleport,loader)
         if ok then H.Queued=true else status("Teleport reload: "..tostring(problem)) end
-    end)
+end
+H.QueueTeleport=queueTeleport
+if player.OnTeleport and type(queue_on_teleport)=="function" then
+    connect(player.OnTeleport,queueTeleport)
 end
 
 window.onUnloaded(H.Destroy)
@@ -811,6 +1389,10 @@ H.UI=widgets
 H.State=S
 H.Play=play
 H.ToggleRecording=toggleRecording
+H.Features=installFeatures({H=H,S=S,Player=player,RS=RS,HTTP=HTTP,Events=events,Packets=packets,Window=window,
+    Widgets=widgets,Section=section,Connect=connect,Save=save,Status=status,State=state,Field=field,GameModule=gameModule,
+    LobbyChoice=lobbyChoice,ScenarioIds=scenarioIds,ValidMacro=validMacro,RefreshMacros=refreshMacros,
+    Folder=folder,StateFile=stateFile,FS=fs,MapName=mapName,Profile=profile,StopPlayback=stopPlayback})
 refreshMacros()
 status("Ready")
 tabs.Macros:Select()
@@ -835,6 +1417,7 @@ if endEvent then connect(endEvent.OnClientEvent,function(won,duration,_,rewards,
     reportJob=game.JobId..":"..tostring(H.MatchGeneration)
     H.Serial+=1;setPlaying(false)
     H.LastResult={Won=won==true,At=os.clock()}
+    if H.Features then H.Features.Result(won==true,rewards,bonus) end
     H.ReportComplete=false
     if H.Recording then toggleRecording() end
     task.spawn(function()
@@ -851,7 +1434,7 @@ task.spawn(function()
     local lastTarget
     while H.Alive do
         setthreadidentity(8)
-        local ok,problem=pcall(function()
+        local ok,problem=xpcall(function()
             local labels,byLabel={},{}
             for model,entry in pairs(H.Units) do
                 if model.Parent then
@@ -882,6 +1465,8 @@ task.spawn(function()
                 local success,value=pcall(function() return buff:GetUpgradePrice(unit) end)
                 if success and type(value)=="number" then price=value end
             end
+            if not H.Alive then return end
+            setthreadidentity(8)
             widgets.UnitInfo:UpdateName(unit and (H.Units[unit].Name.." · Upgrade "..tostring(upgrade and upgrade.Value or "?")..(price and (" · Next: "..price) or "")) or "Select a placed unit")
             widgets.Match:UpdateName(("%s · Wave %s / %s"):format(mapName() or "Lobby",tostring(state("CurrentWave") or 0),tostring(state("MaxWaves") or "?")))
             local started=state("GameStarted")==true
@@ -894,13 +1479,14 @@ task.spawn(function()
             if started and not finished and not H.AutoDone and H.AutoAt and os.clock()>=H.AutoAt then
                 H.AutoDone=true
                 local id=S.Mappings[mapName()]
-                if id and not H.Recording then S.Selected=id;save();refreshMacros();play(id) end
+                if S.AutoPlayback and id and not H.Recording then S.Selected=id;save();refreshMacros();play(id) end
             end
             previousStarted=started;previousFinished=finished
             matchAutomation()
             if finished then finishAutomation() end
-        end)
-        if not ok then status("Update: "..tostring(problem)) end
+            if H.Features then H.Features.Tick(started,finished) end
+        end,debug.traceback)
+        if not ok and H.Alive then H.LastUpdateError=tostring(problem);setthreadidentity(8);status("Update: "..tostring(problem):match("^[^\n]+")) end
         task.wait(0.5)
     end
 end)
