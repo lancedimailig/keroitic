@@ -575,7 +575,7 @@ local H = {Alive=true, Connections={}, Units={}, Pending={}, MacroUnits={}, Seri
 shared.BastionReborn = H
 local folder = "Bastion/AnimeReborn/" .. player.UserId
 local stateFile = folder .. "/state.json"
-local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", Mode="Wave + time", Name="", Webhook="",AutoExecute=true,Scale=0,Blur=true,
+local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", ReplayModes={Wave=true,Time=true}, Name="", Webhook="",AutoExecute=true,Scale=0,Blur=true,
     AutoMaxSpeed=false,AutoSkip=false,AfterMatch="Off",LobbyMode="Story",LobbySelections={}}
 local afterMatchOptions={"Off","Next stage or replay","Replay","Leave to lobby"}
 local featureDefaults={AutoJoin=false,JoinDelay=3,StartDelay=2,AutoSummon=false,SummonCount="x1",SummonDelay=5,
@@ -672,7 +672,12 @@ if fs then
                     end
                 end
             end
-            for _,key in ipairs({"Selected","MappingMap","Mode","Name","Webhook"}) do
+            if type(saved.ReplayModes)=="table" then
+                local modes={}
+                for _,key in ipairs({"Wave","Cash","Time"}) do if saved.ReplayModes[key]==true then modes[key]=true end end
+                if next(modes) then S.ReplayModes=modes end
+            elseif saved.Mode=="Time" then S.ReplayModes={Time=true} end
+            for _,key in ipairs({"Selected","MappingMap","Name","Webhook"}) do
                 if type(saved[key])=="string" then S[key]=saved[key] end
             end
             if type(saved.Macros)=="table" then
@@ -958,6 +963,7 @@ end
 
 local function setPlaying(active)
     H.Playing=active
+    if not active then H.PlayingId=nil end
     if widgets.Play and widgets.Play:GetState()~=active then
         setthreadidentity(8)
         playbackSync=true
@@ -980,6 +986,34 @@ local function waitUntil(test,limit,serial)
     until os.clock()>deadline
     return false,"Timed out waiting for game confirmation"
 end
+local cashRegistry,traitPrices
+local function actionPrice(action,model)
+    if action.Kind=="Upgrade" then
+        assert(model and model.Parent,"Recorded unit is unavailable for cash mode")
+        local level=config(model,"CurrentUpgrade")
+        if level and level.Value>=action.Level then return 0 end
+        local price=buff:GetUpgradePrice(model)
+        assert(finite(price) and price>=0,"Upgrade cost unavailable")
+        return price
+    elseif action.Kind~="Place" then return 0 end
+    cashRegistry=cashRegistry or gameModule(RS.Libs:WaitForChild("RegistryAPI")).registry
+    traitPrices=traitPrices or gameModule(RS.Libs:WaitForChild("TraitPrices"))
+    local slot=(field("Slotbar") or {})[action.Slot]
+    assert(slot and slot.UnitName==action.UnitName,"Loadout slot changed: "..tostring(action.Slot))
+    local unit=cashRegistry.Units[action.UnitName]
+    assert(unit and unit.configuration,"Placement cost unavailable")
+    local base=traitPrices.nextBasePrice(unit.configuration,player.Name,action.UnitName)
+    local price=traitPrices.placementPrice(base,slot.Traits,state("PriceMultiplier"))
+    assert(finite(price) and price>=0,"Placement cost unavailable")
+    return price
+end
+local function matchCash()
+    local stats=player:FindFirstChild("notSavable")
+    local value=stats and stats:FindFirstChild("money")
+    local cash=value and tonumber(value.Value)
+    assert(finite(cash),"Match cash is unavailable")
+    return cash
+end
 local function play(id)
     if H.Playing then return true end
     if H.Recording then status("Stop recording first.");return false end
@@ -990,19 +1024,28 @@ local function play(id)
     if state("GameFinished") then status("Wait for a new match.");return false end
     H.Serial+=1
     local serial=H.Serial
+    local modes=table.clone(S.ReplayModes)
+    H.PlayingId=id
     setPlaying(true)
     task.spawn(function()
         local placed={}
         local started=os.clock()
         local function run()
             for index,action in ipairs(macro.Actions) do
+                local model=placed[action.Id]
+                local price,priceAt=0,-math.huge
                 local ok,reason=waitUntil(function()
-                    return os.clock()-started>=action.Time and
-                        (S.Mode=="Time" or (tonumber(state("CurrentWave")) or 0)>=action.Wave)
+                    if modes.Time and os.clock()-started<action.Time then return false end
+                    if modes.Wave and (tonumber(state("CurrentWave")) or 0)<action.Wave then return false end
+                    if modes.Cash and (action.Kind=="Place" or action.Kind=="Upgrade") then
+                        if os.clock()>=priceAt then price=actionPrice(action,model);priceAt=os.clock()+0.5 end
+                        if matchCash()<price then return false end
+                    end
+                    return true
                 end,600,serial)
                 if not ok then return false,reason end
+                setthreadidentity(8)
                 widgets.Action:UpdateName(("%d / %d · %s · %s"):format(index,#macro.Actions,action.Kind,action.UnitName or "Unit"))
-                local model=placed[action.Id]
                 if action.Kind=="Place" then
                     local slots=field("Slotbar") or {}
                     local slotData=slots[action.Slot] or slots[tostring(action.Slot)]
@@ -1257,8 +1300,32 @@ widgets.Name=playback:Input({Name="New macro name",Placeholder="Name your next r
 widgets.Macro=playback:Dropdown({Name="Saved macro",Search=true,Options={"No recordings"},Default=1,Callback=function(value)
     if not sync and macroIds[value] then S.Selected=macroIds[value];save() end
 end})
-playback:Dropdown({Name="Replay mode",Options={"Wave + time","Time"},Default=S.Mode=="Time" and 2 or 1,Callback=function(value)
-    if not sync then S.Mode=value;save() end
+local replayOrder={"Wave","Cash","Time"}
+local function replaySelections()
+    local selected={}
+    for _,key in ipairs(replayOrder) do if S.ReplayModes[key] then table.insert(selected,key) end end
+    return selected
+end
+local replaySync=false
+widgets.ReplayModes=playback:Dropdown({Name="Replay mode",Options=replayOrder,Multi=true,Required=true,Default=replaySelections(),Callback=function(value)
+    if sync or replaySync or type(value)~="table" then return end
+    local modes={}
+    for _,key in ipairs(replayOrder) do if value[key]==true then modes[key]=true end end
+    if not next(modes) then
+        replaySync=true;widgets.ReplayModes:UpdateSelection(replaySelections());replaySync=false;return
+    end
+    S.ReplayModes=modes;save()
+end})
+widgets.DeleteMacro=playback:Button({Name="Delete selected macro",Callback=function()
+    local id=S.Selected
+    local macro=S.Macros[id]
+    if not macro then status("Choose a saved macro to delete.");return end
+    if H.PlayingId==id then stopPlayback() end
+    S.Macros[id]=nil
+    for map,assigned in pairs(S.Mappings) do if assigned==id then S.Mappings[map]=nil end end
+    local labels,ids=macroOptions()
+    S.Selected=labels[1] and ids[labels[1]] or ""
+    save();refreshMacros();status("Deleted "..macro.Name)
 end})
 local function toggleRecording()
     if H.Playing then status("Stop playback first.");return end
