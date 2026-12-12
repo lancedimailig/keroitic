@@ -50,9 +50,10 @@ local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", Mode="
 local fs = type(readfile)=="function" and type(writefile)=="function" and type(isfile)=="function"
 local window, widgets = nil, {}
 local bus
+local playbackSync=false
 function H.Destroy()
     if not H.Alive then return end
-    H.Alive=false;H.Serial+=1
+    H.Alive=false;H.Serial+=1;H.Playing=false
     if bus and bus.Listener==H.Capture then bus.Listener=nil end
     for _,link in ipairs(H.Connections) do link:Disconnect() end
     if window then pcall(function() window:Unload() end) end
@@ -296,9 +297,19 @@ local function attach(model,isNew)
     watch("priority","Priority")
 end
 
+local function setPlaying(active)
+    H.Playing=active
+    if widgets.Play and widgets.Play:GetState()~=active then
+        setthreadidentity(8)
+        playbackSync=true
+        widgets.Play:UpdateState(active)
+        playbackSync=false
+    end
+end
 local function stopPlayback()
     H.Serial+=1
-    H.Playing=false
+    H.AutoDone=true
+    setPlaying(false)
     status("Playback stopped")
 end
 local function waitUntil(test,limit,serial)
@@ -311,15 +322,16 @@ local function waitUntil(test,limit,serial)
     return false,"Timed out waiting for game confirmation"
 end
 local function play(id)
-    if H.Playing or H.Recording then status("Stop the current macro first.");return end
+    if H.Playing then return true end
+    if H.Recording then status("Stop recording first.");return false end
     local macro=S.Macros[id]
-    if not macro or not validMacro(macro) then status("Choose a valid saved macro.");return end
-    if macro.Map~=mapName() then status("This macro belongs to "..macro.Map);return end
-    if next(H.Units) then status("Start playback before placing units.");return end
-    if state("GameFinished") then status("Wait for a new match.");return end
+    if not macro or not validMacro(macro) then status("Choose a valid saved macro.");return false end
+    if macro.Map~=mapName() then status("This macro belongs to "..macro.Map);return false end
+    if next(H.Units) then status("Start playback before placing units.");return false end
+    if state("GameFinished") then status("Wait for a new match.");return false end
     H.Serial+=1
     local serial=H.Serial
-    H.Playing=true
+    setPlaying(true)
     task.spawn(function()
         local placed={}
         local started=os.clock()
@@ -371,10 +383,11 @@ local function play(id)
         end
         local success,completed,message=pcall(run)
         if serial==H.Serial and H.Alive then
-            H.Playing=false
+            setPlaying(false)
             status(success and message or ("Playback error: "..tostring(completed)))
         end
     end)
+    return true
 end
 
 local catalog={}
@@ -505,8 +518,14 @@ local function toggleRecording()
     status("Recording on "..map)
 end
 playback:Button({Name="Record / stop and save",Callback=toggleRecording})
-playback:Button({Name="Play selected macro",Callback=function() play(S.Selected) end})
-playback:Button({Name="Stop playback",Callback=stopPlayback})
+widgets.Play=playback:Toggle({Name="Play macro",Default=false,Callback=function(active)
+    if playbackSync then return end
+    if active then
+        if not play(S.Selected) then setPlaying(false) end
+    else
+        stopPlayback()
+    end
+end})
 local mapping=section("Macros","Macro Map")
 if not table.find(catalog,S.MappingMap) then S.MappingMap=catalog[1] or "" end
 widgets.Map=mapping:Dropdown({Name="Map",Search=true,Options=catalog,Default=table.find(catalog,S.MappingMap) or 1,Callback=function(value)
@@ -612,7 +631,7 @@ local endEvent=events:FindFirstChild("EndGame")
 if endEvent then connect(endEvent.OnClientEvent,function(won,duration,_,rewards,bonus)
     if reportJob==game.JobId..":"..tostring(H.MatchGeneration) then return end
     reportJob=game.JobId..":"..tostring(H.MatchGeneration)
-    H.Serial+=1;H.Playing=false
+    H.Serial+=1;setPlaying(false)
     if H.Recording then toggleRecording() end
     task.spawn(function() local _,message=sendReport(won==true,duration,rewards,bonus,false);status(message) end)
 end) end
@@ -623,6 +642,7 @@ task.spawn(function()
     local unitSignature=""
     local lastTarget
     while H.Alive do
+        setthreadidentity(8)
         local ok,problem=pcall(function()
             local labels,byLabel={},{}
             for model,entry in pairs(H.Units) do
