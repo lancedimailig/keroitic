@@ -46,7 +46,9 @@ local H = {Alive=true, Connections={}, Units={}, Pending={}, MacroUnits={}, Seri
 shared.BastionReborn = H
 local folder = "Bastion/AnimeReborn/" .. player.UserId
 local stateFile = folder .. "/state.json"
-local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", Mode="Wave + time", Name="", Webhook="",AutoExecute=true,Scale=0,Blur=true}
+local S = {Version=1, Macros={}, Mappings={}, Selected="", MappingMap="", Mode="Wave + time", Name="", Webhook="",AutoExecute=true,Scale=0,Blur=true,
+    AutoMaxSpeed=false,AutoSkip=false,AfterMatch="Off"}
+local afterMatchOptions={"Off","Next stage or replay","Replay","Leave to lobby"}
 local fs = type(readfile)=="function" and type(writefile)=="function" and type(isfile)=="function"
 local window, widgets = nil, {}
 local bus
@@ -99,6 +101,10 @@ if fs then
             if type(saved.AutoExecute)=="boolean" then S.AutoExecute=saved.AutoExecute end
             if type(saved.Scale)=="number" and saved.Scale>=0.45 and saved.Scale<=1 then S.Scale=saved.Scale end
             if type(saved.Blur)=="boolean" then S.Blur=saved.Blur end
+            for _,key in ipairs({"AutoMaxSpeed","AutoSkip"}) do
+                if type(saved[key])=="boolean" then S[key]=saved[key] end
+            end
+            if table.find(afterMatchOptions,saved.AfterMatch) then S.AfterMatch=saved.AfterMatch end
             for _,key in ipairs({"Selected","MappingMap","Mode","Name","Webhook"}) do
                 if type(saved[key])=="string" then S[key]=saved[key] end
             end
@@ -156,6 +162,77 @@ local remote = events:FindFirstChild("Unit")
 local function state(key)
     local ok,value=pcall(store.get,key)
     if ok then return value end
+end
+local packets=gameModule(RS:WaitForChild("Packets"))
+if state("GameFinished")==true and previous then
+    H.LastResult=previous.LastResult;H.ReportComplete=previous.ReportComplete
+    H.EndSubmitted=previous.EndSubmitted
+end
+local speedRemote=events:FindFirstChild("GameSpeedRequest")
+local voteRemote=events:FindFirstChild("VoteEvent")
+local lobbyRemote=events:FindFirstChild("LobbyTeleport")
+local nextSpeedAt,nextSkipAt=0,0
+local function skipWave()
+    if not S.AutoSkip or not remote or state("GameFinished") or os.clock()<nextSkipAt then return end
+    nextSkipAt=os.clock()+2
+    packets.SkipVoteRequest:Fire(true)
+end
+local function matchAutomation()
+    if not remote or state("GameFinished") then return end
+    if S.AutoMaxSpeed and speedRemote and (tonumber(state("GameSpeed")) or 1)<2 and os.clock()>=nextSpeedAt then
+        nextSpeedAt=os.clock()+4
+        speedRemote:FireServer(2)
+    end
+    if state("CanSkip")==true then skipWave() end
+end
+if packets.SkipVoteState and packets.SkipVoteState.OnClientEvent then
+    connect(packets.SkipVoteState.OnClientEvent,function(message)
+        if message=="CanSkip" then skipWave() end
+    end)
+end
+local function endOptionAvailable(name,won)
+    local gui=player:FindFirstChildOfClass("PlayerGui")
+    local main=gui and gui:FindFirstChild("Main")
+    local screen=main and main:FindFirstChild(won and "Victory" or "Lose")
+    local page=screen and screen:FindFirstChild("Page")
+    local info=page and page:FindFirstChild("InfoDisplay")
+    local list=info and info:FindFirstChild("List")
+    local options=list and list:FindFirstChild("Options")
+    local button=options and options:FindFirstChild(name)
+    return button and button.Visible==true
+end
+local function finishAutomation()
+    local result=H.LastResult
+    if not result or H.EndSubmitted or S.AfterMatch=="Off" or os.clock()-result.At<2 then return end
+    if not H.ReportComplete and os.clock()-result.At<10 then return end
+    local action
+    if S.AfterMatch=="Leave to lobby" then
+        if not lobbyRemote then return end
+        H.EndSubmitted=true
+        lobbyRemote:FireServer("request")
+        status("Returning to lobby")
+        return
+    end
+    local votes=RS:FindFirstChild("Votes")
+    local finishVote=votes and votes:FindFirstChild("GameFinish")
+    local playerVotes=finishVote and finishVote:FindFirstChild("PlayerVote")
+    local playerVote=playerVotes and playerVotes:FindFirstChild(player.Name)
+    if not voteRemote or not playerVote then return end
+    if S.AfterMatch=="Next stage or replay" and result.Won and RS:GetAttribute("NextStageLocked")~=true and endOptionAvailable("NextButton",result.Won) then
+        action="Next"
+    elseif endOptionAvailable("ReplayButton",result.Won) then
+        action="Restart"
+    end
+    if action then
+        if playerVote.Value==action then H.EndSubmitted=true;return end
+        if os.clock()<(H.NextEndVoteAt or 0) then return end
+        if (H.EndVoteAttempts or 0)>=5 then
+            H.EndSubmitted=true;status("After-match vote was not accepted");return
+        end
+        H.NextEndVoteAt=os.clock()+1;H.EndVoteAttempts=(H.EndVoteAttempts or 0)+1
+        voteRemote:FireServer("GameFinish",action)
+        status(action=="Next" and "Next stage requested" or "Replay requested")
+    end
 end
 local function field(key)
     local ok,value=pcall(function() return profile:GetField(key) end)
@@ -457,6 +534,20 @@ lobby:Paragraph({Header="Anime Reborn",Body="Select maps in the game's own lobby
 lobby:Dropdown({Name="Map catalog",Search=true,Options=catalog,Default=1,Callback=function()end})
 local live=section("Match","Match status")
 widgets.Match=live:Label({Text="Waiting for match data"})
+local automation=section("Match","Match automation")
+widgets.AutoSpeed=automation:Toggle({Name="Auto max game speed",Default=S.AutoMaxSpeed,Callback=function(value)
+    S.AutoMaxSpeed=value;nextSpeedAt=0;save()
+end})
+widgets.AutoSkip=automation:Toggle({Name="Auto skip waves",Default=S.AutoSkip,Callback=function(value)
+    S.AutoSkip=value;nextSkipAt=0;save()
+    if value and state("CanSkip")==true then skipWave() end
+end})
+widgets.AfterMatch=automation:Dropdown({Name="After match",Options=afterMatchOptions,Default=table.find(afterMatchOptions,S.AfterMatch) or 1,Callback=function(value)
+    if table.find(afterMatchOptions,value) then
+        if S.AfterMatch~=value then H.EndSubmitted=false;H.EndVoteAttempts=0;H.NextEndVoteAt=0 end
+        S.AfterMatch=value;save()
+    end
+end})
 local unitsSection=section("Match","Placed units")
 widgets.Unit=unitsSection:Dropdown({Name="Your units",Search=true,Options={"No units placed"},Default=1,Callback=function(value)
     if not sync then H.SelectedUnit=H.UnitLabels and H.UnitLabels[value] end
@@ -632,8 +723,14 @@ if endEvent then connect(endEvent.OnClientEvent,function(won,duration,_,rewards,
     if reportJob==game.JobId..":"..tostring(H.MatchGeneration) then return end
     reportJob=game.JobId..":"..tostring(H.MatchGeneration)
     H.Serial+=1;setPlaying(false)
+    H.LastResult={Won=won==true,At=os.clock()}
+    H.ReportComplete=false
     if H.Recording then toggleRecording() end
-    task.spawn(function() local _,message=sendReport(won==true,duration,rewards,bonus,false);status(message) end)
+    task.spawn(function()
+        local _,message=sendReport(won==true,duration,rewards,bonus,false)
+        H.ReportComplete=true
+        status(message)
+    end)
 end) end
 H.MatchGeneration=0
 local previousStarted=false
@@ -678,8 +775,9 @@ task.spawn(function()
             widgets.Match:UpdateName(("%s · Wave %s / %s"):format(mapName() or "Lobby",tostring(state("CurrentWave") or 0),tostring(state("MaxWaves") or "?")))
             local started=state("GameStarted")==true
             local finished=state("GameFinished")==true
-            if (started and not previousStarted) or (previousFinished and not finished) then
+            if (started and not previousStarted and not finished) or (previousFinished and not finished) then
                 H.MatchGeneration+=1;H.AutoAt=os.clock()+2;H.AutoDone=false
+                H.LastResult=nil;H.EndSubmitted=false;H.EndVoteAttempts=0;H.NextEndVoteAt=0
                 if not H.Recording and not H.Playing then H.MacroUnits={} end
             end
             if started and not finished and not H.AutoDone and H.AutoAt and os.clock()>=H.AutoAt then
@@ -688,6 +786,8 @@ task.spawn(function()
                 if id and not H.Recording then S.Selected=id;save();refreshMacros();play(id) end
             end
             previousStarted=started;previousFinished=finished
+            matchAutomation()
+            if finished then finishAutomation() end
         end)
         if not ok then status("Update: "..tostring(problem)) end
         task.wait(0.5)
